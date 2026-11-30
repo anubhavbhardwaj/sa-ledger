@@ -3384,6 +3384,9 @@ const HEADER_ALIASES = {
   category:['category'], subcategory:['subcategory','sub'], account:['account','accountcard','card','paymentmethod'],
   spender:['spender','paidby','who','person'], country:['country'], comment:['comment','comments','note','notes']
 };
+// Optional on import, as the app's own export writes them: the original currency and amount (e.g. rupees on an Indian
+// card; the amount stays in euros), and a kind column where income or refund rows go to income instead of expenses.
+const IMPORT_EXTRA = { currency: ['currency','cur'], orig: ['originalamount','original','origamount','amountoriginal'], kind: ['kind','type','entry'] };
 const normHead = h => h.toLowerCase().replace(/[^a-z]/g, '');
 
 // Accepts 2026-09-01, 1/9/2026, 01.09.2026, 1-9-2026 (day first, as in Europe).
@@ -3413,39 +3416,52 @@ $('#importFile').addEventListener('change', async e => {
   const rows = parseCSV((await file.text()).replace(/^\uFEFF/, ''));
   const head = (rows.shift() || []).map(normHead);
   const idx = Object.fromEntries(CSV_COLS.map(c => [c, head.findIndex(h => HEADER_ALIASES[c].includes(h))]));
+  const ix = Object.fromEntries(Object.entries(IMPORT_EXTRA).map(([c, al]) => [c, head.findIndex(h => al.includes(h))]));
   if (idx.date < 0 || idx.amount < 0 || idx.store < 0){ toast('That CSV needs Date, Amount and Store columns.'); return; }
-  const recs = [], bad = [];
+  const recs = [], incs = [], bad = [];
   rows.forEach((r, n) => {
     const o = {}; CSV_COLS.forEach(c => o[c] = idx[c] >= 0 ? (r[idx[c]] || '').trim() : '');
     o.amount = parseAmount(o.amount);
     o.date = parseDate(o.date);
     if (!o.date || !(o.amount > 0) || !o.store) { bad.push(n + 2); return; }
     o.category ||= 'Uncategorized'; o.account ||= 'Unknown'; o.spender ||= 'Anubhav';
-    recs.push(o);
+    const cur = ix.currency >= 0 ? (r[ix.currency] || '').trim().toUpperCase() : '', orig = ix.orig >= 0 ? parseAmount(r[ix.orig] || '') : NaN;
+    const fx = /^[A-Z]{3}$/.test(cur) && cur !== 'EUR' && orig > 0 ? { currency: cur, origAmount: orig, fxRate: Math.round(o.amount / orig * 1e8) / 1e8 } : {};
+    if (ix.kind >= 0 && /^(income|refund|credit)$/i.test((r[ix.kind] || '').trim())){
+      const inc = { amount: o.amount, date: o.date, source: o.store, category: o.category === 'Uncategorized' ? 'Refund' : o.category, account: o.account, earner: o.spender, ...fx };
+      if (o.comment) inc.comment = o.comment;
+      incs.push(inc); return;
+    }
+    recs.push({ ...o, ...fx });
   });
-  const existing = new Map();
-  state.items.forEach(i => existing.set(dupKey(i), (existing.get(dupKey(i)) || 0) + 1));
-  const seen = new Map(), fresh = [];
-  for (const r of recs){ const k = dupKey(r); const c = (seen.get(k) || 0) + 1; seen.set(k, c); if (c > (existing.get(k) || 0)) fresh.push(r); }
-  state.pendingImport = fresh;
+  const fresh = newOnly(recs, state.items, dupKey), freshInc = newOnly(incs, state.income, incKey);
+  state.pendingImport = fresh; state.pendingImportInc = freshInc;
+  const skipped = recs.length - fresh.length + incs.length - freshInc.length, n = fresh.length + freshInc.length;
   const bar = $('#importBar'); bar.hidden = false;
-  bar.innerHTML = `<div class="left"><strong>${esc(file.name)}</strong><span class="note">${fresh.length} new expense${fresh.length===1?'':'s'} · ${eur.format(sumRaw(fresh))}${recs.length - fresh.length ? ` · ${recs.length - fresh.length} already in the ledger, skipped` : ''}${bad.length ? ` · ${bad.length} unreadable row${bad.length===1?'':'s'} skipped (line ${bad.slice(0,5).join(', ')}${bad.length>5?'…':''})` : ''}</span></div>
-    <div style="display:flex;gap:8px"><button class="btn" type="button" id="impCancel">Cancel</button><button class="btn primary" type="button" id="impGo" ${fresh.length?'':'disabled'}>Import ${fresh.length}</button></div>`;
+  bar.innerHTML = `<div class="left"><strong>${esc(file.name)}</strong><span class="note">${fresh.length} new expense${fresh.length===1?'':'s'} · ${eur.format(sumRaw(fresh))}${freshInc.length ? ` · ${freshInc.length} income or refund${freshInc.length===1?'':'s'} · ${eur.format(sumRaw(freshInc))}` : ''}${skipped ? ` · ${skipped} already in the ledger, skipped` : ''}${bad.length ? ` · ${bad.length} unreadable row${bad.length===1?'':'s'} skipped (line ${bad.slice(0,5).join(', ')}${bad.length>5?'…':''})` : ''}</span></div>
+    <div style="display:flex;gap:8px"><button class="btn" type="button" id="impCancel">Cancel</button><button class="btn primary" type="button" id="impGo" ${n?'':'disabled'}>Import ${n}</button></div>`;
 });
+// Rows already in the ledger (same day, amount and store) are skipped, as many times as they're there.
+const incKey = r => [r.date, (+r.amount).toFixed(2), (r.source||'').toLowerCase()].join('|');
+function newOnly(rows, have, key){
+  const existing = new Map(); have.forEach(i => existing.set(key(i), (existing.get(key(i)) || 0) + 1));
+  const seen = new Map(); return rows.filter(r => { const k = key(r), c = (seen.get(k) || 0) + 1; seen.set(k, c); return c > (existing.get(k) || 0); });
+}
 function renderImportBar(){ if (!state.pendingImport) $('#importBar').hidden = true; }
 document.addEventListener('click', async e => {
-  if (e.target.id === 'impCancel'){ state.pendingImport = null; $('#importBar').hidden = true; }
+  if (e.target.id === 'impCancel'){ state.pendingImport = state.pendingImportInc = null; $('#importBar').hidden = true; }
   if (e.target.id === 'impGo'){
-    const recs = state.pendingImport || []; e.target.disabled = true; e.target.textContent = 'Importing…';
+    const recs = state.pendingImport || [], incs = state.pendingImportInc || []; e.target.disabled = true; e.target.textContent = 'Importing…';
     try {
       const me = usernameOf(state.user), now = Date.now();
-      for (let i = 0; i < recs.length; i += 400){
+      const all = [...recs.map(r => [expensesCol, r]), ...incs.map(r => [incomeCol, r])];
+      for (let i = 0; i < all.length; i += 400){
         const b = writeBatch(fs);
-        recs.slice(i, i+400).forEach((r, j) => b.set(doc(expensesCol), { ...r, createdAt: new Date(now + i + j).toISOString(), createdBy: me }));
+        all.slice(i, i+400).forEach(([col, r], j) => b.set(doc(col), { ...r, createdAt: new Date(now + i + j).toISOString(), createdBy: me }));
         await b.commit();
       }
-      state.pendingImport = null; $('#importBar').hidden = true; state.period = 'all';
-      toast('Imported ' + recs.length + ' expenses'); render();
+      state.pendingImport = state.pendingImportInc = null; $('#importBar').hidden = true; state.period = 'all';
+      toast(`Imported ${recs.length} expense${recs.length===1?'':'s'}${incs.length ? ` and ${incs.length} income or refund${incs.length===1?'':'s'}` : ''}`); render();
     } catch (x){ toast(writeError(x)); e.target.disabled = false; e.target.textContent = 'Retry import'; }
   }
 });

@@ -25,6 +25,29 @@ for (const mobile of [false, true]) test(`every page opens without errors (${mob
   await clean(app);
 });
 
+test('import CSV: rupee amounts are kept, refund rows go to income, and the same file again adds nothing', async () => {
+  const app = await openApp(), { page } = app;
+  await app.seed({ accounts: { c1: { name: 'IDFC', type: 'card', currency: 'INR', owner: 'Anubhav' } } });
+  await app.go('transactions'); await page.waitForTimeout(150);
+  const csv = ['kind,date,amount,store,category,subcategory,account,spender,country,comment,currency,original_amount',
+    'expense,2026-11-16,28.84,UrbanClap,Wedding,,IDFC,Anubhav,India,refunded later,INR,2984.00',
+    'income,2026-11-18,29.12,UrbanClap,Refund,,IDFC,Anubhav,India,refund of the booking,INR,2984.00',
+    'expense,2026-11-16,5.00,Bakery,Groceries,,Wise,Anubhav,Germany,,EUR,5.00'].join('\n');
+  const pick = async () => { await page.setInputFiles('#importFile', { name: 'fix.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) }); await page.waitForTimeout(150); };
+  await pick();
+  assert.match(await app.text('#importBar'), /2 new expenses · €33\.84 · 1 income or refund · €29\.12/);
+  await page.click('#impGo'); await page.waitForTimeout(300);
+  const ex = await dbDocs(app, 'expenses'), inc = await dbDocs(app, 'income');
+  const uc = ex.find(e => e.store === 'UrbanClap');
+  assert.deepEqual([uc.amount, uc.currency, uc.origAmount, uc.account], [28.84, 'INR', 2984, 'IDFC']);
+  assert.ok(Math.abs(uc.fxRate - 28.84 / 2984) < 1e-8);
+  assert.equal(ex.find(e => e.store === 'Bakery').currency, undefined, 'euros stay plain');
+  assert.deepEqual([inc.length, inc[0].source, inc[0].category, inc[0].earner, inc[0].origAmount, inc[0].comment], [1, 'UrbanClap', 'Refund', 'Anubhav', 2984, 'refund of the booking']);
+  await pick();
+  assert.match(await app.text('#importBar'), /0 new expenses · €0\.00 · 3 already in the ledger, skipped/);
+  await clean(app);
+});
+
 test('planner, compare both with the evening before: all 10 days are searched and a pick becomes a trip', async () => {
   const app = await openApp(), { page } = app, s = d(60), e = d(65);
   await app.go('trips'); await page.click('#tripMore'); await page.click('#tripMoreMenu [data-plan=""]');
