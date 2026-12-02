@@ -94,6 +94,39 @@ test('planner, meet somewhere new: places for both, a Rome group with no answer 
   await clean(app);
 });
 
+test('planner, both to India: 22 days in two requests, three ways compared, a together pick becomes a trip with the hop', async () => {
+  const app = await openApp(), { page } = app;
+  await app.go('trips'); await page.click('#tripMore'); await page.click('#tripMoreMenu [data-plan=""]');
+  assert.doesNotMatch(await app.text('#planAirports'), /JAI/, 'India airports only for India');
+  await page.click('[data-planwho="india"]');
+  assert.match(await app.text('#planAirports'), /India.*JAI.*DEL/);
+  await page.fill('#planStart', d(60)); await page.dispatchEvent('#planStart', 'change');
+  await page.fill('#planEnd', d(80)); await page.dispatchEvent('#planEnd', 'change');
+  await page.fill('#planNights', '14');
+  assert.match(await app.text('#planCost'), /^22 price searches: to India and back/);
+  await page.click('#planGo'); await page.waitForSelector('.plcard');
+  assert.equal(app.api.calls.filter(p => p === '/api/trip-plan').length, 2, 'the server takes 12 days a request');
+  const log = await page.$$eval('.pllog .plrow small', els => els.map(x => x.textContent));
+  assert.equal(log.length, 22);
+  assert.ok(log.every(t => /kept of/.test(t)), 'every day answered: ' + log.join(' | '));
+  assert.match(await app.text('.pllog'), /Sulekha’s hop out/);
+  assert.deepEqual(await page.$$eval('#planOut .plsec h4', x => x.map(h => h.textContent)), ['Together from Germany', 'Together from Rome', 'Separately']);
+  assert.match(await app.text('#planOut .plcmp'), /^Best value: /);
+  const ger = await app.text('#planOut .plsec >> nth=0');
+  // Sulekha's cheapest hop (21:30) lands too late for a same-day flight, so it goes the day before; the cheapest flight
+  // out on the evening before the first day has no hop that early, so together starts on the first day.
+  assert.match(ger, /Sulekha’s hop · €90 · out the day before, a night in Ingolstadt/);
+  assert.match(ger, /€270 for both Both of you · €90 each/, 'the shared flights (€45 each way) for two, plus the €90 hop');
+  await page.locator('#planOut .plsec').nth(0).locator('[data-planindia]').first().click();
+  await page.waitForSelector('#tripDetail .tblist');
+  const rows = await page.$$eval('#tripDetail .tblist .tbrow', r => r.map(x => x.textContent));
+  assert.equal(rows.length, 4, 'two shared flights and the two hops');
+  assert.equal(rows.filter(r => /\(both\)/.test(r)).length, 2);
+  assert.equal(rows.filter(r => /\(Sulekha\)/.test(r)).length, 2);
+  assert.match(await app.text('#tripDetail'), /India, /);
+  await clean(app);
+});
+
 test('to book: typing keeps focus, the estimate saves, the trip adds up spent, booked and still to book', async () => {
   const app = await openApp(), { page } = app;
   await app.seed({

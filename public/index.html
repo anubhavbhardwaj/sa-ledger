@@ -1499,7 +1499,7 @@ label.f input,label.f select{min-width:0;max-width:100%;border:1px solid var(--l
     <div class="fields">
       <label class="f">Leave from<input id="planStart" type="date"></label>
       <label class="f">Back by<input id="planEnd" type="date"></label>
-      <label class="f">At least (nights)<input id="planNights" type="number" min="0" max="14" step="1" inputmode="numeric"></label>
+      <label class="f">At least (nights)<input id="planNights" type="number" min="0" max="60" step="1" inputmode="numeric"></label>
       <label class="f">Stops<select id="planNonstop"><option value="">Any</option><option value="1">Nonstop only</option></select></label>
       <label class="f full">The evening before<select id="planEve"><option value="1">Also look at flights the evening before (from 17:00)</option><option value="">No, leave on the first day</option></select></label>
     </div>
@@ -8372,8 +8372,14 @@ document.addEventListener('change', e => {
 const PLAN_SIDES = {
   ing: { city: 'Ingolstadt', ap: { MUC: ['Munich', 75], NUE: ['Nuremberg', 70], FMM: ['Memmingen', 110] } },
   rome: { city: 'Rome', ap: { FCO: ['Fiumicino', 45], CIA: ['Ciampino', 45] } },
+  // India, only for "Both → India": home is Jaipur; Delhi has the nonstops from Munich and Rome, then about 5 hours by road.
+  ind: { city: 'Jaipur', label: 'India', ap: { JAI: ['Jaipur', 30], DEL: ['Delhi', 300] } },
 };
-const PLAN_DIRS = { a: { who: 'Anubhav', from: 'ing', to: 'rome' }, s: { who: 'Sulekha', from: 'rome', to: 'ing' } };
+const PLAN_DIRS = { a: { who: 'Anubhav', from: 'ing', to: 'rome' }, s: { who: 'Sulekha', from: 'rome', to: 'ing' },
+  // To India each from home; flying together, one of you first hops to the other's city on a separate ticket.
+  ia: { who: 'Anubhav', from: 'ing', to: 'ind' }, is: { who: 'Sulekha', from: 'rome', to: 'ind' },
+  ha: { who: 'Anubhav', from: 'ing', to: 'rome', hop: true }, hs: { who: 'Sulekha', from: 'rome', to: 'ing', hop: true } };
+const PLAN_HOP_GAP = 3;   // hours between the hop and the long flight on the same day (separate tickets, same airport)
 const PLAN_HOUR = 5;   // € an extra hour together is worth, for "best value"
 const PLAN_EVE = '17:00';   // flights the evening before the first day count from this time
 state.plan = null;
@@ -8395,11 +8401,11 @@ function openPlan(tripId){
 }
 function planForm(){
   const P = state.plan;
-  $('#planWho').innerHTML = [['a', 'Anubhav → Rome'], ['s', 'Sulekha → Ingolstadt'], ['both', 'Compare both'], ['meet', 'Meet somewhere new']].map(([k, l]) => `<button type="button" role="radio" data-planwho="${k}" aria-checked="${P.who === k}">${l}</button>`).join('');
+  $('#planWho').innerHTML = [['a', 'Anubhav → Rome'], ['s', 'Sulekha → Ingolstadt'], ['both', 'Compare both'], ['meet', 'Meet somewhere new'], ['india', 'Both → India']].map(([k, l]) => `<button type="button" role="radio" data-planwho="${k}" aria-checked="${P.who === k}">${l}</button>`).join('');
   $('#planStart').value = P.start; $('#planEnd').value = P.end; $('#planNights').value = P.nights; $('#planNonstop').value = P.nonstop ? '1' : '';
   $('#planMeet').hidden = P.who !== 'meet'; $('#planInterest').value = P.interest || '';
   $('#planEve').value = P.eve ? '1' : ''; $('#planEnd').min = P.start || '';
-  $('#planAirports').innerHTML = Object.values(PLAN_SIDES).map(sd => `<div class="row"><span>${sd.city}</span>${Object.entries(sd.ap).map(([c, [n, acc]]) =>
+  $('#planAirports').innerHTML = Object.entries(PLAN_SIDES).filter(([k]) => k !== 'ind' || P.who === 'india').map(([, sd]) => `<div class="row"><span>${sd.label || sd.city}</span>${Object.entries(sd.ap).map(([c, [n, acc]]) =>
     `<label title="about ${durTxt(acc)} from ${sd.city}"><input type="checkbox" data-planap="${c}" ${P.off[c] ? '' : 'checked'}> ${c} <span class="muted">${n}</span></label>`).join('')}</div>`).join('');
   planCost();
 }
@@ -8411,6 +8417,7 @@ function planLegs(P){
   const outs = [P.start, addDays(P.start, 1)].filter(d => d < P.end), rets = [addDays(P.end, -1), P.end].filter(d => d > P.start);
   const eve = P.eve && addDays(P.start, -1) >= today() ? addDays(P.start, -1) : null;
   const aps = side => planAps(P, side);
+  if (P.who === 'india') return planIndiaLegs(P, outs, rets, eve);
   const dirs = P.who === 'both' || P.who === 'meet' ? ['a', 's'] : [P.who], legs = [];
   for (const d of dirs){
     const D = PLAN_DIRS[d], f = aps(D.from), t = P.who === 'meet' ? P.dest.airport : aps(D.to); if (!f || !t) continue;
@@ -8420,11 +8427,26 @@ function planLegs(P){
   }
   return legs;
 }
+// India: from Germany and from Rome to India and back, plus the hop between Rome and Germany for flying together. The hop
+// goes on the long flight's day or the day before (from 17:00 on the evening before the first day), and back on the day
+// the return lands or the next.
+function planIndiaLegs(P, outs, rets, eve){
+  const ind = planAps(P, 'ind'), home = { ing: planAps(P, 'ing'), rome: planAps(P, 'rome') }, legs = [];
+  if (!ind || !home.ing || !home.rome) return [];
+  const add = (d, f, t, backs) => {
+    if (eve) legs.push({ dir: d, way: 'out', from: f, to: t, date: eve, eve: true });
+    for (const date of [...new Set(outs)]) legs.push({ dir: d, way: 'out', from: f, to: t, date });
+    for (const date of [...new Set(backs)]) legs.push({ dir: d, way: 'ret', from: t, to: f, date });
+  };
+  for (const d of ['ia', 'is']) add(d, home[PLAN_DIRS[d].from], ind, rets);
+  for (const d of ['hs', 'ha']) add(d, home[PLAN_DIRS[d].from], home[PLAN_DIRS[d].to], [...rets, addDays(P.end, 1)]);
+  return legs;
+}
 function planCost(){
   const P = state.plan;
   if (P.who === 'meet' && !P.dest){ $('#planCost').textContent = P.start && P.end ? '2 searches to find places both of you can fly to (free plan: 250 a month)' : 'Pick the dates first.'; return; }
   const n = planLegs(P).length;
-  $('#planCost').textContent = n ? `${n} price search${n === 1 ? '' : 'es'} (free plan: 250 a month; the same days again within 6 hours are free)` : 'Pick the dates first.';
+  $('#planCost').textContent = n ? `${n} price search${n === 1 ? '' : 'es'}${P.who === 'india' ? ': to India and back from Germany and from Rome, and the hop between them' : ''} (free plan: 250 a month; the same days again within 6 hours are free)` : 'Pick the dates first.';
 }
 // Every outbound × return pair that fits the nights, with price, hours together and travel time.
 function planCombos(P, d){
@@ -8473,7 +8495,7 @@ const PLAN_HOME_NAMES = /^(rome|munich|nuremberg|memmingen|ingolstadt)$/i;
 function planPlaces(P){
   const [a, s] = P.explore || [];
   if (!a || !s) return { both: [], one: [], na: 0, ns: 0 };
-  const home = new Set(Object.values(PLAN_SIDES).flatMap(sd => Object.keys(sd.ap)));
+  const home = new Set([PLAN_SIDES.ing, PLAN_SIDES.rome].flatMap(sd => Object.keys(sd.ap)));
   const key = p => (p.name + '|' + (p.country || '')).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
   const side = list => { const m = new Map(); for (const p of list || []){ if (home.has(p.airport) || PLAN_HOME_NAMES.test(p.name)) continue; const k = key(p); if (!m.has(k) || m.get(k).price > p.price) m.set(k, p); } return m; };
   const A = side(a.places), S = side(s.places);
@@ -8535,16 +8557,133 @@ function planRenderMeet(P, el){
       : `<p class="muted" style="margin:0">${planGaps(P) || `No flights line up for both of you${P.nonstop ? ' nonstop' : ''} with at least ${P.nights} night${P.nights === 1 ? '' : 's'}.`} See below what each day’s search found.</p>`) + planSearchLog(P)
     + `<p class="muted" style="margin:8px 0 0;font-size:12px">Flight prices per person, one way each, from Google Flights${P.res.left != null ? ` · ${P.res.left} searches left this month` : ''}. Hotel is Google’s “from” price a night, for the nights you overlap.</p>`;
 }
+// --- India: together from Germany, together from Rome, or each from home and meeting in Jaipur ---
+const PLAN_INDIA = {
+  ing: { label: 'Together from Germany', sub: 'Sulekha first flies Rome → Germany, then you fly to India together.', main: 'ia', hop: 'hs', hopper: 'Sulekha', city: 'Ingolstadt' },
+  rome: { label: 'Together from Rome', sub: 'Anubhav first flies to Rome, then you fly to India together.', main: 'is', hop: 'ha', hopper: 'Anubhav', city: 'Rome' },
+  apart: { label: 'Separately', sub: 'Each of you flies from home and you meet in Jaipur.' },
+};
+const plMs = iso => Date.parse(iso + ':00Z');
+const plDay = iso => iso.slice(0, 10);
+const indAcc = ap => (PLAN_SIDES.ind.ap[ap]?.[1] || 0) * 6e4;   // from an Indian airport to home in Jaipur, in ms
+function planHopList(P, d, way){
+  return (P.res?.legs || []).filter(l => l.dir === d && l.way === way)
+    .flatMap(l => (l.options || []).filter(o => (!l.eve || hhmm(o.dep) >= PLAN_EVE) && (!P.nonstop || o.stops === 0)).map(o => ({ ...o, date: l.date, eve: !!l.eve })));
+}
+// The cheapest hop that fits, on separate tickets: the same day at the same airport with 3 hours between, or the day before
+// (out) or after (back) from any of the airports.
+function planHopOut(hops, o){
+  return hops.filter(h => { const n = planDays(plDay(h.arr), plDay(o.dep)); return n === 1 || (n === 0 && h.to === o.from && plMs(h.arr) + PLAN_HOP_GAP * 3.6e6 <= plMs(o.dep)); })
+    .sort((x, y) => x.price - y.price || plMs(y.arr) - plMs(x.arr))[0];
+}
+function planHopBack(hops, r){
+  return hops.filter(h => { const n = planDays(plDay(r.arr), plDay(h.dep)); return n === 1 || (n === 0 && h.from === r.to && plMs(h.dep) >= plMs(r.arr) + PLAN_HOP_GAP * 3.6e6); })
+    .sort((x, y) => x.price - y.price || plMs(x.dep) - plMs(y.dep))[0];
+}
+// Time together counts from reaching Jaipur (Delhi adds the drive) until leaving for the airport.
+function planIndiaTogether(P, way){
+  const W = PLAN_INDIA[way], outs = planHopList(P, W.hop, 'out'), backs = planHopList(P, W.hop, 'ret'), list = [];
+  for (const c of planCombos(P, W.main)){
+    const ho = planHopOut(outs, c.o), hb = planHopBack(backs, c.r); if (!ho || !hb) continue;
+    const together = (plMs(c.r.dep) - indAcc(c.r.from) - plMs(c.o.arr) - indAcc(c.o.to)) / 3.6e6; if (together <= 0) continue;
+    const price = 2 * c.price + ho.price + hb.price;
+    list.push({ way, c, ho, hb, together, nights: planDays(plDay(c.o.arr), plDay(c.r.dep)), price, value: price - PLAN_HOUR * 2 * together });
+  }
+  return list;
+}
+function planIndiaApart(P){
+  const top = d => [...planCombos(P, d)].sort((x, y) => x.value - y.value).slice(0, 25), A = top('ia'), S = top('is'), out = [];
+  for (const a of A) for (const b of S){
+    const inA = plMs(a.o.arr) + indAcc(a.o.to), inB = plMs(b.o.arr) + indAcc(b.o.to);
+    const together = (Math.min(plMs(a.r.dep) - indAcc(a.r.from), plMs(b.r.dep) - indAcc(b.r.from)) - Math.max(inA, inB)) / 3.6e6; if (together <= 0) continue;
+    const price = a.price + b.price;
+    out.push({ way: 'apart', a, b, together, gap: Math.abs(inA - inB) / 6e4, first: inA <= inB ? 'Anubhav' : 'Sulekha',
+      nights: planDays([plDay(a.o.arr), plDay(b.o.arr)].sort().pop(), [plDay(a.r.dep), plDay(b.r.dep)].sort()[0]), price, value: price - PLAN_HOUR * 2 * together });
+  }
+  return out;
+}
+const planIndiaLists = P => ({ ing: planIndiaTogether(P, 'ing'), rome: planIndiaTogether(P, 'rome'), apart: planIndiaApart(P) });
+const planIndiaLegsOf = k => k.way === 'apart' ? [[k.a.o, 'Anubhav'], [k.a.r, 'Anubhav'], [k.b.o, 'Sulekha'], [k.b.r, 'Sulekha']]
+  : [[k.c.o, 'both'], [k.c.r, 'both'], [k.ho, PLAN_INDIA[k.way].hopper], [k.hb, PLAN_INDIA[k.way].hopper]];
+function planIndiaCard(label, k, note, top){
+  const i = state.plan._india.push(k) - 1, who = t => `<div class="plmeta" style="font-weight:600;color:var(--ink-2)">${t}</div>`;
+  const delhi = planIndiaLegsOf(k).some(([l]) => l.to === 'DEL' || l.from === 'DEL') ? ' · via Delhi, about 5 h by road to Jaipur' : '';
+  let body, foot;
+  if (k.way === 'apart'){
+    body = who(`Anubhav · ${eur0.format(k.a.price)}`) + planLegHtml('Out', k.a.o, 'ia') + planLegHtml('Back', k.a.r, 'ia')
+      + who(`Sulekha · ${eur0.format(k.b.price)}`) + planLegHtml('Out', k.b.o, 'is') + planLegHtml('Back', k.b.r, 'is');
+    foot = k.gap >= 30 ? ` · ${k.first} gets to Jaipur ${durTxt(Math.round(k.gap))} earlier` : ' · you get to Jaipur within half an hour of each other';
+  } else {
+    const W = PLAN_INDIA[k.way], wo = planDays(plDay(k.ho.arr), plDay(k.c.o.dep)), wb = planDays(plDay(k.c.r.arr), plDay(k.hb.dep));
+    const waitOut = wo ? `the day before, a night in ${W.city}` : `lands ${durTxt(Math.round((plMs(k.c.o.dep) - plMs(k.ho.arr)) / 6e4))} before the flight`;
+    const waitBack = wb ? 'home the next day' : `leaves ${durTxt(Math.round((plMs(k.hb.dep) - plMs(k.c.r.arr)) / 6e4))} after landing`;
+    body = who(`Both of you · ${eur0.format(k.c.price)} each`) + planLegHtml('Out', k.c.o, W.main) + planLegHtml('Back', k.c.r, W.main)
+      + who(`${W.hopper}’s hop · ${eur0.format(k.ho.price + k.hb.price)} · out ${waitOut}; back ${waitBack}`) + planLegHtml('Out', k.ho, W.hop) + planLegHtml('Back', k.hb, W.hop);
+    foot = '';
+  }
+  return `<div class="plcard ${top ? 'top' : ''}"><div class="plhead"><span><span class="tag2">${label}</span>${note ? ` <span class="plmeta">${note}</span>` : ''}</span><span class="pr">${eur0.format(k.price)}<span class="plmeta" style="font-weight:400"> for both</span></span></div>
+    ${body}<div class="plhead"><span class="plmeta">${togetherTxt(k.together)} together in Jaipur · ${k.nights} night${k.nights === 1 ? '' : 's'}${foot}${delhi}</span>
+      <span class="plact"><button class="btn primary small" type="button" data-planindia="${i}">${state.plan.tripId ? 'Add to the trip' : 'Plan this trip'}</button></span></div></div>`;
+}
+function planRenderIndia(P, el){
+  if (!P.res){ el.innerHTML = P.busy ? '<p class="muted">Asking Google Flights for each day, from Germany, from Rome and the hop between…</p>'
+    : '<p class="muted" style="margin:0">Compares flying to India together from Germany, together from Rome (one of you hops to the other first), or separately, meeting in Jaipur. Time together counts from reaching Jaipur.</p>'; return; }
+  P._india = [];
+  const L = planIndiaLists(P), errs = [...new Set(P.res.legs.filter(l => l.error).map(l => l.error))];
+  const pick = (list, f) => [...list].sort(f)[0];
+  const best = Object.keys(PLAN_INDIA).map(w => ({ w, list: L[w], bv: pick(L[w], (x, y) => x.value - y.value || x.price - y.price), ch: pick(L[w], (x, y) => x.price - y.price || y.together - x.together) }));
+  const have = best.filter(b => b.bv).sort((x, y) => x.bv.value - y.bv.value), none = best.filter(b => !b.bv);
+  let cmp = '';
+  if (have.length){
+    const b0 = have[0].bv, more = (b) => { const d = b.bv.price - b0.price, t = b.bv.together - b0.together;
+      return `${PLAN_INDIA[b.w].label}: ${eur0.format(b.bv.price)}${Math.abs(d) >= 5 ? ` (${eur0.format(Math.abs(d))} ${d > 0 ? 'more' : 'less'}${Math.abs(t) >= 3 ? `, ${togetherTxt(Math.abs(t))} ${t > 0 ? 'more' : 'less'} together` : ''})` : ''}.`; };
+    cmp = `<div class="plcmp"><strong>Best value: ${PLAN_INDIA[have[0].w].label.toLowerCase()}</strong>, ${eur0.format(b0.price)} for both with ${togetherTxt(b0.together)} together in Jaipur. ${have.slice(1).map(more).join(' ')}${none.length ? ` Nothing lined up ${none.map(b => PLAN_INDIA[b.w].label.toLowerCase()).join(' or ')}.` : ''}</div>`;
+  }
+  const noneTxt = w => {
+    if (w === 'apart') return planCombos(P, 'ia').length && planCombos(P, 'is').length ? 'Your days in Jaipur don’t overlap with these flights.' : `No flights fit${P.nonstop ? ' nonstop' : ''} with at least ${P.nights} night${P.nights === 1 ? '' : 's'} for one of you.`;
+    const W = PLAN_INDIA[w];
+    return planCombos(P, W.main).length ? `No hop for ${W.hopper} lines up with these flights: it has to land ${PLAN_HOP_GAP} hours before at the same airport, or the day before.` : `No flights from ${W.city} fit${P.nonstop ? ' nonstop' : ''} with at least ${P.nights} night${P.nights === 1 ? '' : 's'}.`;
+  };
+  const secs = best.map(({ w, bv, ch }) => {
+    const picks = [['Best value', bv, `each hour together in Jaipur counts as €${PLAN_HOUR} each`], ['Cheapest', ch, '']].filter(([, k], j, a) => k && a.findIndex(([, x]) => x === k) === j);
+    return `<div class="plsec"><h4>${PLAN_INDIA[w].label}</h4><span class="plmeta">${PLAN_INDIA[w].sub}</span>${picks.length ? picks.map(([l, k, n], j) => planIndiaCard(l, k, n, j === 0)).join('') : `<p class="muted" style="margin:0">${noneTxt(w)}</p>`}</div>`;
+  });
+  el.innerHTML = (errs.length ? `<p class="err" style="margin:0">Some days couldn’t be searched: ${esc(errs.join('; '))}</p>` : '') + (have.length ? planAiBox(P) : '') + cmp + secs.join('') + planSearchLog(P)
+    + `<p class="muted" style="margin:8px 0 0;font-size:12px">Flight prices per person, one way each, from Google Flights${P.res.left != null ? ` · ${P.res.left} searches left this month` : ''}. “For both” counts a shared flight twice and adds the hop. Prices change; check before booking.</p>`;
+}
+// An India pick becomes a trip for both (or goes onto the trip it was opened from) with its four flights to book.
+async function planUseIndia(i){
+  const P = state.plan, k = P._india?.[i]; if (!k) return;
+  const me = usernameOf(state.user), now = new Date().toISOString(), legs = planIndiaLegsOf(k), dates = legs.map(([l]) => l.date).sort(), start = dates[0], end = dates[dates.length - 1];
+  try {
+    let tripId = P.tripId || state.trips.find(t => t.type !== 'visit' && t.type !== 'office' && t.traveller === 'Both' && t.start && t.start <= end && (t.end || t.start) >= start)?.id;
+    const created = !tripId;
+    if (!tripId) tripId = (await addDoc(tripsCol, { name: `India, ${MON[+start.slice(5, 7) - 1]} ${start.slice(0, 4)}`, type: 'holiday', traveller: 'Both', start, end, createdAt: now, createdBy: me })).id;
+    const b = writeBatch(fs);
+    legs.forEach(([leg, who]) => { const n = who === 'both' ? 2 : 1;
+      b.set(doc(toBookCol), pickDoc(TB_KEYS, { tripId, what: `Flight ${leg.from} → ${leg.to} (${who})`, type: 'flight', forDate: leg.date, byDate: tbBy('flight', leg.date), price: leg.price * n,
+        note: `${leg.airline || ''} ${leg.numbers.join(', ')} · ${hhmm(leg.dep)}–${hhmm(leg.arr)}${leg.stops ? ' · ' + leg.stops + ' stop' + (leg.stops > 1 ? 's' : '') : ' · nonstop'} · seen at ${eur0.format(leg.price)}${n > 1 ? ' each' : ''} on ${shortDate(today())}`.trim().slice(0, 300),
+        done: false, createdAt: now, createdBy: me })); });
+    await b.commit();
+    $('#planDlg').close();
+    state.openTrip = tripId; state.attachOpen = false;
+    if (state.page !== 'trips') location.hash = 'trips'; else render();
+    window.scrollTo(0, 0);
+    toast(created ? 'India trip created with the flights to book' : 'Flights added to the trip’s To book list');
+    state.plan = null;
+  } catch (e){ P.err = e?.code === 'permission-denied' ? 'Not saved: publish the latest Firestore rules, then try again.' : writeError(e); planRender(); }
+}
 // "No return flights found for Sulekha (29 Mar, 30 Mar)": which side came back empty, when nothing pairs up.
+const planWho = d => PLAN_DIRS[d].who + (PLAN_DIRS[d].hop ? '’s hop' : '');
 function planGaps(P){
   const by = {};
   for (const l of P.res?.legs || []){ const k = l.dir + l.way; (by[k] ||= { l, any: false, days: [] }); if ((l.options || []).some(o => !l.eve || hhmm(o.dep) >= PLAN_EVE)) by[k].any = true; else by[k].days.push(shortDate(l.date)); }
-  return Object.values(by).filter(x => !x.any).map(x => `No ${x.l.way === 'out' ? 'outbound' : 'return'} flights found for ${PLAN_DIRS[x.l.dir].who} (${x.days.join(', ')}).`).join(' ');
+  return Object.values(by).filter(x => !x.any).map(x => `No ${x.l.way === 'out' ? 'outbound' : 'return'} flights found for ${planWho(x.l.dir)} (${x.days.join(', ')}).`).join(' ');
 }
 // What each day search came back with, so an empty result can be traced (no flights, all before 17:00, too few nights...).
 function planSearchLog(P){
   const legs = P.res?.legs || []; if (!legs.length) return '';
-  const who = d => PLAN_DIRS[d].who;
+  const who = planWho;
   return `<details class="plmore pllog"><summary>What the searches found <span class="muted" style="font-size:11px">(server ${esc(P.res.v || 'old')})</span></summary>${legs.map(l => {
     const n = (l.options || []).length, eveN = l.eve ? (l.options || []).filter(o => hhmm(o.dep) >= PLAN_EVE).length : null;
     return `<div class="plrow"><span>${who(l.dir)} ${l.way === 'out' ? 'out' : 'back'} · ${wday(l.date)} ${shortDate(l.date)} · ${esc(l.from.replace(/,/g, '/'))} → ${esc(l.to.replace(/,/g, '/'))}${l.eve ? ' (from 17:00)' : ''}${l.cachedAt ? ' · saved result' : ''}${l.split ? ' · asked each airport separately' : ''}
@@ -8559,6 +8698,13 @@ function planCandidates(P){
     return pick(planMeetCombos(P), 14).map((m, i) => ({ id: 'm' + i, m,
       text: `Anubhav out: ${planLegTxt(m.a.o)} | Anubhav back: ${planLegTxt(m.a.r)} | Sulekha out: ${planLegTxt(m.b.o)} | Sulekha back: ${planLegTxt(m.b.r)} | flights €${m.price} for both${m.hotel ? `, hotel about €${m.hotel}` : ''} | together ${togetherTxt(m.together)}, ${m.nights} nights | first lands ${durTxt(Math.round(m.gap))} before the other` }));
   }
+  if (P.who === 'india'){
+    const L = planIndiaLists(P);
+    const txt = k => k.way === 'apart'
+      ? `Separately | Anubhav out: ${planLegTxt(k.a.o)} | Anubhav back: ${planLegTxt(k.a.r)} | Sulekha out: ${planLegTxt(k.b.o)} | Sulekha back: ${planLegTxt(k.b.r)} | €${k.price} for both | together in Jaipur ${togetherTxt(k.together)}, ${k.nights} nights | ${k.first} gets to Jaipur ${durTxt(Math.round(k.gap))} earlier`
+      : `${PLAN_INDIA[k.way].label}, same flights | out: ${planLegTxt(k.c.o)} | back: ${planLegTxt(k.c.r)} | ${PLAN_INDIA[k.way].hopper}'s hop out: ${planLegTxt(k.ho)} | hop back: ${planLegTxt(k.hb)} | €${k.price} for both with the hop | together in Jaipur ${togetherTxt(k.together)}, ${k.nights} nights`;
+    return [...pick(L.ing, 5), ...pick(L.rome, 5), ...pick(L.apart, 5)].map((k, i) => ({ id: 'i' + i, k, text: txt(k) }));
+  }
   const dirs = P.who === 'both' ? ['a', 's'] : [P.who];
   return dirs.flatMap(d => pick(planCombos(P, d), dirs.length > 1 ? 10 : 16).map((c, i) => ({ id: d + i, d, c,
     text: `${PLAN_DIRS[d].who} travels to ${PLAN_SIDES[PLAN_DIRS[d].to].city} | out: ${planLegTxt(c.o)} | back: ${planLegTxt(c.r)} | €${c.price} | together ${togetherTxt(c.together)}, ${planDays(c.o.date, c.r.date)} nights | door to door ${durTxt(c.travel)} of travel` })));
@@ -8566,14 +8712,16 @@ function planCandidates(P){
 function planAiContext(P){
   const ap = side => Object.entries(PLAN_SIDES[side].ap).filter(([c]) => !P.off[c]).map(([c, [n, m]]) => `${c} ${n} (${durTxt(m)} from ${PLAN_SIDES[side].city})`).join(', ');
   return [`Today ${today()}. Free to travel from ${P.start} (${wday(P.start)}) to ${P.end} (${wday(P.end)})${P.eve ? `, also flights the evening before from ${PLAN_EVE}` : ''}; at least ${P.nights} nights.`,
-    P.who === 'meet' ? `They meet in ${P.dest.name}, ${P.dest.country || ''}, both flying there.` : P.who === 'both' ? 'Either Anubhav flies to Rome or Sulekha flies to Ingolstadt; compare both.' : `${PLAN_DIRS[P.who].who} flies to ${PLAN_SIDES[PLAN_DIRS[P.who].to].city}.`,
+    P.who === 'meet' ? `They meet in ${P.dest.name}, ${P.dest.country || ''}, both flying there.` : P.who === 'both' ? 'Either Anubhav flies to Rome or Sulekha flies to Ingolstadt; compare both.'
+      : P.who === 'india' ? `Both go to India; home there is Jaipur. Three ways: together on the same flights from Germany (Sulekha first flies Rome to Germany on a separate ticket), together from Rome (Anubhav first flies to Rome), or separately, each from home, meeting in Jaipur. Time together counts from reaching Jaipur. Indian airports: ${ap('ind')}.`
+      : `${PLAN_DIRS[P.who].who} flies to ${PLAN_SIDES[PLAN_DIRS[P.who].to].city}.`,
     `Anubhav's airports: ${ap('ing')}. Sulekha's airports: ${ap('rome')}.`, P.nonstop ? 'Only nonstop flights were kept.' : ''].filter(Boolean).join('\n');
 }
 function planAiBox(P){
   const A = P.ai || {};
   let picks = '';
   if (A.picks?.length) picks = A.picks.map((p, j) => { const x = A.cand[p.id]; if (!x) return '';
-    return `<div class="plwhy"><strong>${esc(p.label)}</strong> ${esc(p.why)}</div>` + (x.m ? planMeetCard('AI pick', x.m, '', j === 0) : planCard('AI pick', x.c, x.d, '', j === 0)); }).join('');
+    return `<div class="plwhy"><strong>${esc(p.label)}</strong> ${esc(p.why)}</div>` + (x.m ? planMeetCard('AI pick', x.m, '', j === 0) : x.k ? planIndiaCard('AI pick', x.k, '', j === 0) : planCard('AI pick', x.c, x.d, '', j === 0)); }).join('');
   return `<div class="plai"><label class="f full" style="margin:0">What matters to you <span class="muted">(optional)</span>
       <textarea id="planCond" rows="2" placeholder="e.g. I can only leave after 17:00 on Wednesday, rather Munich than Memmingen, Sulekha doesn’t want to land after 22:00, a bit more money is fine for more time together">${esc(P.cond || '')}</textarea></label>
     <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap"><span class="plmeta">The AI sees every combination found here and picks with your conditions in mind.</span>
@@ -8599,6 +8747,7 @@ function planRender(){
   const meetList = P.who === 'meet' && !P.dest;
   $('#planGo').disabled = P.busy; $('#planGo').textContent = P.busy ? 'Searching…' : meetList ? (P.explore ? 'Search places again' : 'Find places') : P.res ? 'Search again' : 'Find flights';
   if (P.who === 'meet') return planRenderMeet(P, el);
+  if (P.who === 'india') return planRenderIndia(P, el);
   if (!P.res){ el.innerHTML = P.busy ? '<p class="muted">Asking Google Flights for each day…</p>' : ''; return; }
   P._cards = [];
   const dirs = P.who === 'both' ? ['a', 's'] : [P.who];
@@ -8630,7 +8779,7 @@ async function planSearch(){
   if (!P.start || !P.end) P.err = 'Pick when you can leave and when you need to be back.';
   else if (P.end <= P.start) P.err = '“Back by” has to be after “Leave from”.';
   else if (P.start < today()) P.err = 'That date has passed.';
-  else if (planDays(P.start, P.end) > 21) P.err = 'Keep it to three weeks at most.';
+  else if (P.who === 'india' ? planDays(P.start, P.end) > 62 : planDays(P.start, P.end) > 21) P.err = P.who === 'india' ? 'Keep it to two months at most.' : 'Keep it to three weeks at most.';
   if (!P.err && P.who === 'meet' && !P.dest){
     const a = planAps(P, 'ing'), b = planAps(P, 'rome');
     if (!a || !b) P.err = 'Pick at least one airport on each side.';
@@ -8648,10 +8797,16 @@ async function planSearch(){
   if (P.err) return planRender();
   P.busy = true; P.ai = null; planRender();
   try {
-    const r = await api('/api/trip-plan', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ legs: legs.map(({ from, to, date }) => ({ from, to, date })) }) });
-    const j = await r.json();
-    // A day the server didn't answer shows as an error instead of looking like "no flights".
-    P.res = { left: j.left, v: j.v || 'old', legs: legs.map((l, i) => ({ ...l, ...(j.legs?.[i] || { error: 'Not searched (the server skipped this day)' }), dir: l.dir, way: l.way })) };
+    // The server takes 12 days a request; India needs about 22, asked one request after another.
+    const res = { legs: [] };
+    for (let k = 0; k < legs.length; k += 12){
+      const part = legs.slice(k, k + 12);
+      const r = await api('/api/trip-plan', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ legs: part.map(({ from, to, date }) => ({ from, to, date })) }) });
+      const j = await r.json(); res.left = j.left; res.v = j.v || 'old';
+      // A day the server didn't answer shows as an error instead of looking like "no flights".
+      res.legs.push(...part.map((l, i) => ({ ...l, ...(j.legs?.[i] || { error: 'Not searched (the server skipped this day)' }), dir: l.dir, way: l.way })));
+    }
+    P.res = res;
   } catch (x){ P.err = x.message; }
   P.busy = false; if (state.plan === P) planRender();
 }
@@ -8712,11 +8867,13 @@ document.addEventListener('click', e => {
   const t = e.target;
   const op = t.closest('[data-plan]'); if (op){ openPlan(op.dataset.plan || null); return; }
   if (!state.plan) return;
-  const w = t.closest('[data-planwho]'); if (w){ const P = state.plan, was = P.who; P.who = w.dataset.planwho; if ((was === 'meet') !== (P.who === 'meet')) P.res = null; planForm(); planRender(); return; }
+  // Results from another kind of search don't fit: meeting somewhere, India and the visits each search their own days.
+  const w = t.closest('[data-planwho]'); if (w){ const P = state.plan, was = P.who, kind = x => x === 'meet' || x === 'india' ? x : 'visit'; P.who = w.dataset.planwho; if (kind(was) !== kind(P.who)){ P.res = null; P.ai = null; } planForm(); planRender(); return; }
   const pl = t.closest('[data-planplace]'); if (pl){ const P = state.plan; P.dest = P._places?.[+pl.dataset.planplace]; if (!P.dest) return; P.res = null; planCost(); planSearch(); return; }
   if (t.closest('[data-planback]')){ const P = state.plan; P.dest = null; P.res = null; planCost(); planRender(); return; }
   if (t.closest('[data-planai]')){ planAsk(); return; }
   const mu = t.closest('[data-planmeet]'); if (mu){ mu.disabled = true; planUseMeet(+mu.dataset.planmeet); return; }
+  const ui = t.closest('[data-planindia]'); if (ui){ ui.disabled = true; planUseIndia(+ui.dataset.planindia); return; }
   if (t.id === 'planGo'){ planSearch(); return; }
   if (t.closest('#planClose')){ $('#planDlg').close(); return; }
   const u = t.closest('[data-planuse]'); if (u){ u.disabled = true; planUse(+u.dataset.planuse); return; }
