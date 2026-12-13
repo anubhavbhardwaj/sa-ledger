@@ -3926,10 +3926,15 @@ function avgMonthlySpend(){
 const envSavingsGroup = () => (state.envCfg?.groups || []).find(x => /sav|invest/i.test(x.name));
 // An investment account's monthly target: its envelope's (the one taking transfers to it), when it has one with a
 // target, so the budget, the account and the projection use one number; else the account's own.
+// Envelope targets are in euros: an account in rupees gets it at today's rate (€40 is about ₹4,000, not ₹40), and
+// keeps its own target until that rate is known.
 function accTarget(a){
-  const cfg = state.envCfg, tg = cfg?.targets || {};
-  if (ENVELOPES && envOn()) for (const g of cfg.groups || []) for (const e of g.envs || []) if ((e.src || []).some(x => srcNorm(x) === srcNorm(TO + a.name)) && +tg[e.id] > 0) return { v: +tg[e.id], env: e.name, own: +a.target || 0 };
-  return { v: +a.target || 0, env: null, own: +a.target || 0 };
+  const cfg = state.envCfg, tg = cfg?.targets || {}, cur = a.currency || 'EUR', own = +a.target || 0;
+  if (ENVELOPES && envOn()) for (const g of cfg.groups || []) for (const e of g.envs || []) if ((e.src || []).some(x => srcNorm(x) === srcNorm(TO + a.name)) && +tg[e.id] > 0){
+    const eur = +tg[e.id], rate = cur === 'EUR' ? 1 : state.fxLatest[cur];
+    return rate > 0 ? { v: eur / rate, env: e.name, eur, own } : { v: own, env: null, own };
+  }
+  return { v: own, env: null, own };
 }
 function goalBudget(g, m = envMonthSel()){
   if (g.type !== 'invest' || !envOn()) return null;
@@ -5828,7 +5833,7 @@ function renderInvDetail(a){
     <div><button class="btn ghost" type="button" data-backaccs>← Wealth</button></div>
     <div class="tdhead">
       <div><span class="ttype"><i style="background:${ACC_DOT.investment}"></i>${INV_TYPE[a.invType] || 'Investment'}</span>${a.valueMode === 'auto' ? '<span class="modelled">modelled</span>' : ''}<h1>${esc(a.name)}</h1>
-        <p>${esc(a.owner)} · ${cur}${a.returnPct !== undefined ? ' · expects ' + a.returnPct + '% a year' : ''}${(() => { const T = accTarget(a); return T.v ? ' · target ' + fmtW(a, T.v) + ' a month' + (T.env ? ` (its envelope’s${T.own && Math.abs(T.own - T.v) >= 1 ? `; the account said ${fmtW(a, T.own)}` : ''})` : '') : ''; })()}</p></div>
+        <p>${esc(a.owner)} · ${cur}${a.returnPct !== undefined ? ' · expects ' + a.returnPct + '% a year' : ''}${(() => { const T = accTarget(a); return T.v ? ' · target ' + fmtW(a, T.v) + ' a month' + (T.env ? ` (its envelope’s${(a.currency || 'EUR') !== 'EUR' ? ' ' + eur0.format(T.eur) : ''}${T.own && Math.abs(T.own - T.v) >= 1 ? `; the account said ${fmtW(a, T.own)}` : ''})` : '') : ''; })()}</p></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn" type="button" data-editacc="${esc(a.id)}">Edit</button>
         <button class="btn primary" type="button" data-addsnap="${esc(a.id)}">+ Add month</button>

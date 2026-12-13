@@ -1682,6 +1682,19 @@ test('investing: the goal says when its envelopes’ targets add up to something
   await clean(app);
 });
 
+test('investing: a rupee policy takes its envelope’s euro target at today’s rate (€40 is ₹4,000, not ₹40)', async () => {
+  const app = await openApp(), { page } = app, m = month(0), s = m + '-01', now = new Date().toISOString();
+  await page.route('https://api.frankfurter.dev/**', r => r.fulfill({ contentType: 'application/json', body: JSON.stringify({ amount: 1, base: 'INR', date: d(0), rates: { EUR: 0.01 } }) }));
+  await app.seed({ accounts: { db: { name: 'Deutsche Bank', type: 'bank', currency: 'EUR', owner: 'Anubhav' },
+      p: { name: 'ULIP LIC', type: 'investment', invType: 'ulip', valueMode: 'auto', currency: 'INR', owner: 'Anubhav', target: 3300, returnPct: 6 } },
+    invSnapshots: { p_m: { accountId: 'p', month: m, value: 300000, investment: 0, opening: true, createdAt: now } },
+    settings: { envelopes: { start: s, accounts: ['Deutsche Bank'], opening: 3000, trips: false, updatedAt: now, targets: { lic: 40 },
+      groups: [{ id: 'gs', name: 'Savings & investing', envs: [{ id: 'lic', name: 'ULIP LIC', src: ['→ULIP LIC'], owner: 'Anubhav' }] }], assigned: {} } } });
+  await page.waitForTimeout(400); await app.go('wealth'); await page.waitForTimeout(400); await page.click('[data-acc="p"]'); await page.waitForTimeout(300);
+  assert.match(await app.text('#accDetail .tdhead'), /target ₹4,000 a month \(its envelope’s €40; the account said ₹3,300\)/);
+  await clean(app);
+});
+
 test('adding: the form shows which envelope the entry lands in and what it leaves (card, no envelope, transfer out, income)', async () => {
   const app = await openApp(), { page } = app, m = month(0), s = m + '-01', now = new Date().toISOString();
   await app.seed({ accounts: { db: { name: 'Deutsche Bank', type: 'bank', currency: 'EUR', owner: 'Anubhav' }, amex: { name: 'AMEX', type: 'card', currency: 'EUR', owner: 'Anubhav' },
