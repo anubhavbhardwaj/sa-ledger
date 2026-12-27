@@ -964,6 +964,7 @@ label.f input,label.f select{min-width:0;max-width:100%;border:1px solid var(--l
       <section class="kpis" id="kpis" aria-label="Summary"></section>
       <div class="banner" id="inboxBar" hidden></div>
       <div class="banner" id="ppBar" data-ppbar hidden></div>
+      <div class="banner" data-livebar hidden></div>
       <div class="banner" data-bkinboxbar hidden></div>
       <div class="banner" data-ccbar hidden></div>
       <div data-paybar hidden></div>
@@ -1007,6 +1008,7 @@ label.f input,label.f select{min-width:0;max-width:100%;border:1px solid var(--l
         <input id="importFile" type="file" accept=".csv,text/csv" hidden>
         <button id="exportBtn" type="button" hidden>Export CSV</button>
       </div>
+      <div class="banner" data-livebar hidden></div>
       <div class="banner" id="importBar" hidden></div>
       <div class="banner" data-ccbar hidden></div>
       <div class="txbar"><input id="search" type="search" placeholder="Search store, comment or category" aria-label="Search transactions"><button class="btn" id="filterBtn" type="button" aria-expanded="false" aria-controls="toolbar">Filters <span class="badge" id="filterCount" hidden></span></button><button class="btn" id="selBtn" type="button" aria-pressed="false">Select</button></div>
@@ -1089,6 +1091,7 @@ label.f input,label.f select{min-width:0;max-width:100%;border:1px solid var(--l
         </div>
         <div class="banner" id="tripSetup" hidden></div>
         <div class="banner" data-ppbar hidden></div>
+        <div class="banner" data-livebar hidden></div>
         <div class="banner" data-bkinboxbar hidden></div>
         <section class="kpis" id="tripKpis" aria-label="Trip summary"></section>
         <div id="tripList" style="display:grid;gap:18px"></div>
@@ -1866,6 +1869,7 @@ onAuthStateChanged(auth, user => {
     const gl = snap.docs.find(x => x.id === 'goals'); state.goals = gl ? gl.data().items || [] : [];
     const ev = snap.docs.find(x => x.id === 'envelopes'); state.envCfg = ev ? ev.data() : null;
     const pp = snap.docs.find(x => x.id === 'people'); state.people = pp ? pp.data().items || [] : [];
+    const tl = snap.docs.find(x => x.id === 'tripLive'); state.tripLive = tl ? tl.data().trips || {} : {};
     if ($('#ppDlg')?.open && state.ppView === 'list') renderPeople();
     renderPassportBar();
     const tx = snap.docs.find(x => x.id === 'tax'); state.tax = tx ? tx.data() : {};
@@ -1944,6 +1948,48 @@ function fmtRange(a, b){
   return shortDate(a, true) + ' – ' + shortDate(b, true);
 }
 const tripLabel = t => t.name + (t.start ? ' · ' + fmtRange(t.start, t.end).replace(/ \d{4}$/, '') : '');
+// "On this trip now": while a trip is on, new expenses dated during it go to it, for whoever travels on it (a trip for
+// both: either of you; a trip for one: only that person's). It stops with End, when the trip is marked finished, or
+// after its last day. The window stays (settings/tripLive), so a statement imported later still finds the trip.
+function liveWindow(t){
+  const r = (state.tripLive || {})[t.id]; if (!r?.since) return null;
+  return { since: r.since, until: [r.until, t.end].filter(Boolean).sort()[0] || null };
+}
+// On right now: switched on, not ended or finished, and not past its last day.
+const tripLiveNow = t => { const r = t && (state.tripLive || {})[t.id]; return !!r?.since && !r.until && !t.closed && (!t.end || today() <= t.end); };
+const liveWho = t => t.traveller === 'Both' ? 'by either of you' : 'by ' + t.traveller;
+// The trip a new expense goes to. The Add form asks only trips on right now (nowOnly); an import also finds a trip
+// that has ended, for rows dated while it was on.
+function liveTripFor(spender, date, nowOnly){
+  let best = null, bw = null;
+  if (date) for (const t of state.trips){
+    if (nowOnly && !tripLiveNow(t)) continue;
+    const w = liveWindow(t); if (!w || date < w.since || (w.until && date > w.until)) continue;
+    if (t.traveller !== 'Both' && t.traveller !== spender) continue;
+    if (!best || w.since > bw.since){ best = t; bw = w; }
+  }
+  return best;
+}
+async function setTripLive(id, on, quiet){
+  const t = state.tripMap[id]; if (!t) return;
+  const me = usernameOf(state.user), now = new Date().toISOString(), all = { ...(state.tripLive || {}) };
+  // From today, or from the first day when the trip has already begun; End closes it today.
+  if (on) all[id] = { since: t.start && t.start < today() ? t.start : today(), by: me, at: now };
+  else if (all[id]) all[id] = { ...all[id], until: today(), by: me, at: now };
+  else return;
+  const trips = Object.fromEntries(Object.entries(all).filter(([k, v]) => state.tripMap[k] && v?.since).sort((a, b) => b[1].since.localeCompare(a[1].since)).slice(0, 30));
+  try {
+    await setDoc(doc(fs, 'settings', 'tripLive'), { trips, updatedAt: now, updatedBy: me }); state.tripLive = trips; render();
+    if (!quiet) toast(on ? `On: new expenses ${liveWho(t)} go to ${t.name}` : `${t.name} is off: new expenses are daily life again`);
+  } catch (x){ toast(x?.code === 'permission-denied' ? 'Not saved: publish the latest Firestore rules first.' : writeError(x)); }
+}
+function renderLiveBar(){
+  const on = state.trips.filter(tripLiveNow);
+  const html = on.length ? `<div class="left"><strong>● On a trip</strong>${on.map(t => { const w = liveWindow(t);
+      return `<span class="note">${esc(t.name)}: new expenses ${liveWho(t)} go to it${w.until ? ' until ' + shortDate(w.until) : ''}</span>`; }).join('')}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">${on.map(t => `<button class="btn" type="button" data-triplive="${esc(t.id)}" data-on="0">End${on.length > 1 ? ' ' + esc(t.name) : ''}</button>`).join('')}</div>` : '';
+  $$('[data-livebar]').forEach(b => { b.hidden = !on.length; b.innerHTML = html; });
+}
 function tripStatus(t){
   if (!t.start) return 'nodate';
   const td = today(), end = t.end || t.start;
@@ -2056,6 +2102,7 @@ function render(){
   if (state.page === 'wealth') renderWealth();
   if (state.page === 'overview' || state.page === 'transactions') renderCcBars();
   if (state.page === 'overview' || state.page === 'wealth') renderPayBars();
+  renderLiveBar();
   fillDatalists();
 }
 
@@ -2706,7 +2753,7 @@ function writeError(x){ return x?.code === 'permission-denied' ? 'This account i
 const dlg = $('#dlg');
 const F = k => $('#f-' + k);
 function setKind(kind, locked){
-  state.kind = kind;
+  state.kind = kind; if (kind === 'expense' && typeof liveTripPick === 'function') setTimeout(liveTripPick);
   const inc = kind === 'income', tr = kind === 'transfer';
   $$('#kindSeg [data-kind]').forEach(b => { b.setAttribute('aria-checked', b.dataset.kind === kind); b.disabled = !!locked && b.dataset.kind !== kind; });
   $('#dlgTitle').textContent = (state.editing ? 'Edit ' : 'Add ') + kind;
@@ -3122,7 +3169,15 @@ F('account').addEventListener('change', curFromAccount); F('to').addEventListene
 // The account's usual country fills Country, unless you typed one or the entry is on a trip.
 F('account').addEventListener('change', () => { if (state.kind !== 'expense' || state.touched?.has('country') || F('trip').value) return; const c = state.accCountry?.get(F('account').value.trim().toLowerCase()); if (c){ F('country').value = c; if (typeof moreSummary === 'function') moreSummary(); } });
 F('account').addEventListener('input', trHint); F('to').addEventListener('input', trHint);
+// The trip that's on for this spender and date, until you choose a trip yourself.
+function liveTripPick(){
+  if (!state.tripAuto || state.editing || state.kind !== 'expense') return;
+  const t = liveTripFor(F('spender').value, F('date').value, true);
+  if (F('trip').value !== (t ? t.id : '')){ F('trip').value = t ? t.id : ''; moreSummary(); }
+}
+F('spender').addEventListener('change', liveTripPick); F('date').addEventListener('change', liveTripPick);
 F('trip').addEventListener('change', () => {
+  state.tripAuto = false;
   const t = state.tripMap[F('trip').value];
   if (t && t.currency && t.currency !== F('cur').value && !state.editing){ F('cur').value = t.currency; state.fxAuto = true; fxRefresh(); }
 });
@@ -3151,10 +3206,14 @@ function openAdd(kind, tripId){
   F('account').value = state.lastAccount[kind] || '';
   F('to').value = '';
   if (kind === 'income') F('category').value = 'Salary';
+  // While a trip is on, a new expense starts on it (and keeps following the spender and date until you pick a trip).
+  const live = !tripId && kind === 'expense' ? liveTripFor(F('spender').value, F('date').value, true) : null;
+  state.tripAuto = !tripId;
+  if (live) tripId = live.id;
   fillTripSelect(tripId || '');
   const tr = tripId && state.tripMap[tripId];
   setCur(tr && tr.currency ? tr.currency : 'EUR');
-  setMore(!!tripId);
+  setMore(!!tripId && !live);
   state.curAuto = false;
   if (!(tr && tr.currency)) curFromAccount();
   setKind(kind, false);
@@ -3435,10 +3494,13 @@ $('#importFile').addEventListener('change', async e => {
     recs.push({ ...o, ...fx });
   });
   const fresh = newOnly(recs, state.items, dupKey), freshInc = newOnly(incs, state.income, incKey);
+  // Rows dated while a trip was on go to it, for whoever travels on it.
+  for (const r of fresh) if (!r.tripId){ const t = liveTripFor(r.spender, r.date); if (t) r.tripId = t.id; }
+  const onTrips = [...new Set(fresh.filter(r => r.tripId).map(r => state.tripMap[r.tripId]?.name).filter(Boolean))], nTrip = fresh.filter(r => r.tripId).length;
   state.pendingImport = fresh; state.pendingImportInc = freshInc;
   const skipped = recs.length - fresh.length + incs.length - freshInc.length, n = fresh.length + freshInc.length;
   const bar = $('#importBar'); bar.hidden = false;
-  bar.innerHTML = `<div class="left"><strong>${esc(file.name)}</strong><span class="note">${fresh.length} new expense${fresh.length===1?'':'s'} · ${eur.format(sumRaw(fresh))}${freshInc.length ? ` · ${freshInc.length} income or refund${freshInc.length===1?'':'s'} · ${eur.format(sumRaw(freshInc))}` : ''}${skipped ? ` · ${skipped} already in the ledger, skipped` : ''}${bad.length ? ` · ${bad.length} unreadable row${bad.length===1?'':'s'} skipped (line ${bad.slice(0,5).join(', ')}${bad.length>5?'…':''})` : ''}</span></div>
+  bar.innerHTML = `<div class="left"><strong>${esc(file.name)}</strong><span class="note">${fresh.length} new expense${fresh.length===1?'':'s'} · ${eur.format(sumRaw(fresh))}${freshInc.length ? ` · ${freshInc.length} income or refund${freshInc.length===1?'':'s'} · ${eur.format(sumRaw(freshInc))}` : ''}${nTrip ? ` · ${nTrip} go to ${esc(onTrips.join(', '))}` : ''}${skipped ? ` · ${skipped} already in the ledger, skipped` : ''}${bad.length ? ` · ${bad.length} unreadable row${bad.length===1?'':'s'} skipped (line ${bad.slice(0,5).join(', ')}${bad.length>5?'…':''})` : ''}</span></div>
     <div style="display:flex;gap:8px"><button class="btn" type="button" id="impCancel">Cancel</button><button class="btn primary" type="button" id="impGo" ${n?'':'disabled'}>Import ${n}</button></div>`;
 });
 // Rows already in the ledger (same day, amount and store) are skipped, as many times as they're there.
@@ -3589,6 +3651,13 @@ document.addEventListener('click', async e => {
   try { const batch = writeBatch(fs); matched.forEach(m => m.bks.forEach(x => batch.set(doc(fs, 'bookings', x.id), pickDoc(BK_KEYS, { ...x, expenseId: m.exp.id, updatedBy: usernameOf(state.user) }))));
     await batch.commit(); toast('Linked ' + matched.map(m => m.exp.store).join(', ')); } catch (x){ toast(writeError(x)); }
 });
+// Under a trip's name while it's on: since when, and the expenses from those days that are still daily life.
+function liveLine(t){
+  if (!tripLiveNow(t)) return '';
+  const w = liveWindow(t), left = state.items.filter(i => !i.tripId && i.date >= w.since && i.date <= today() && (t.traveller === 'Both' || i.spender === t.traveller)).length;
+  return `<p style="color:var(--pos)">● On since ${shortDate(w.since)}: new expenses ${liveWho(t)} go to this trip${w.until ? ' until ' + shortDate(w.until) : ''}.${left
+    ? ` ${left} from these days ${left === 1 ? 'isn’t' : 'aren’t'} on it yet: <button class="linkbtn" type="button" data-attach>attach</button>` : ''}</p>`;
+}
 function renderTripDetail(t){
   const ex = tripExpenses(t.id).sort((a,b) => b.date.localeCompare(a.date));
   const total = sum(ex), RB = reimbAll().trips[t.id];
@@ -3623,8 +3692,10 @@ function renderTripDetail(t){
   $('#tripDetail').innerHTML = `
     <div><button class="btn ghost" type="button" data-backtrips>← All trips</button></div>
     <div class="tdhead">
-      <div><span class="ttype"><i style="background:${TRIP_DOT[t.type]}"></i>${TRIP_TYPE[t.type]}</span><h1>${esc(t.name)}</h1><p>${fmtRange(t.start, t.end)} · ${esc(t.traveller)}${t.currency ? ' · local currency ' + t.currency : ''}${t.notes ? ' · ' + esc(t.notes) : ''}</p></div>
+      <div><span class="ttype"><i style="background:${TRIP_DOT[t.type]}"></i>${TRIP_TYPE[t.type]}</span><h1>${esc(t.name)}</h1><p>${fmtRange(t.start, t.end)} · ${esc(t.traveller)}${t.currency ? ' · local currency ' + t.currency : ''}${t.notes ? ' · ' + esc(t.notes) : ''}</p>${liveLine(t)}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${tripLiveNow(t) ? `<button class="btn primary" type="button" data-triplive="${esc(t.id)}" data-on="0">● On now · End</button>`
+          : !t.closed && (!t.end || t.end >= today()) ? `<button class="btn" type="button" data-triplive="${esc(t.id)}" data-on="1" title="New expenses ${liveWho(t)} go to this trip until you end it or it's over">On this trip now</button>` : ''}
         <button class="btn" type="button" data-edittrip="${esc(t.id)}">Edit trip</button>
         ${t.closed || (t.start && t.start <= today()) ? `<button class="btn" type="button" data-tripclose="${esc(t.id)}">${t.closed ? 'Reopen' : 'Mark as finished'}</button>` : ''}
         ${t.type === 'visit' && (!t.start || (t.end || t.start) >= today()) ? `<button class="btn" type="button" data-plan="${esc(t.id)}">✈ Find flights</button>` : ''}
@@ -4885,6 +4956,7 @@ document.addEventListener('click', async e => {
   if (t.closest('[data-backtrips]')){ state.openTrip = null; render(); return; }
   const et = t.closest('[data-edittrip]'); if (et){ openTripDlg(state.tripMap[et.dataset.edittrip]); return; }
   const at = t.closest('[data-addtotrip]'); if (at){ openAdd('expense', at.dataset.addtotrip); return; }
+  const lv = t.closest('[data-triplive]'); if (lv){ lv.disabled = true; setTripLive(lv.dataset.triplive, lv.dataset.on === '1'); return; }
   if (t.closest('[data-attach]')){ state.attachOpen = !state.attachOpen; render(); return; }
   if (t.closest('[data-attachall]')){ state.attachAll = !state.attachAll; render(); return; }
   const ul = t.closest('[data-unlink]');
@@ -7045,7 +7117,7 @@ function addFromInbox(id){
   state.fromInbox = id;
   $('#dlgTitle').textContent = kind === 'income' ? 'Add captured income' : 'Add captured payment';
   F('amount').value = it.amount;
-  F('date').value = localDate(it.receivedAt);
+  F('date').value = localDate(it.receivedAt); liveTripPick();
   F('store').value = it.merchant || '';
   const h = kind === 'expense' ? historyFor(it.merchant) : null;
   if (h){ F('category').value = h.category || ''; F('account').value = h.account || ''; F('country').value = h.country || F('country').value; if (h.subcategory) F('subcategory').value = h.subcategory; }
@@ -7192,7 +7264,7 @@ async function addRecurring(r){
 }
 function editRecurring(r){
   const x = r.last;
-  openAdd(r.kind);
+  openAdd(r.kind); state.tripAuto = false; F('trip').value = '';
   F('date').value = r.due;
   if (r.kind === 'transfer'){ F('account').value = x.from; F('to').value = x.to; }
   else { F('store').value = r.kind === 'income' ? x.source : x.store; F('category').value = x.category || ''; F('account').value = x.account || '';
@@ -7444,7 +7516,9 @@ document.addEventListener('click', async e => {
   const t = state.tripMap[b.dataset.tripclose]; if (!t) return;
   const d = pickDoc(TRIP_KEYS, t); d.updatedBy = usernameOf(state.user); if (!t.closed) d.closed = true;
   b.disabled = true;
-  try { await setDoc(doc(fs, 'trips', t.id), d); toast(t.closed ? 'Trip reopened' : `${t.name} marked finished${+t.budget > sum(tripExpenses(t.id)) ? ': its leftover budget no longer counts' : ''}`);
+  try { const wasLive = !t.closed && tripLiveNow(t);
+    await setDoc(doc(fs, 'trips', t.id), d); toast(t.closed ? 'Trip reopened' : `${t.name} marked finished${+t.budget > sum(tripExpenses(t.id)) ? ': its leftover budget no longer counts' : ''}`);
+    if (wasLive) await setTripLive(t.id, false, true);   // finishing a trip ends "on this trip now"
     if ($('#fcDlg').open) renderForecastBreakdown(); }
   catch (x){ toast(writeError(x) + (x?.code === 'permission-denied' ? ' Update the Firestore rules first.' : '')); }
   finally { b.disabled = false; }
@@ -7897,6 +7971,7 @@ function bkOfferExpense(items, ids, tripId, date, queue, of){
   const [P, ...rest] = queue; if (!P) return;
   const main = P.items[0];
   openAdd('expense', tripId || undefined);
+  if (!tripId){ state.tripAuto = false; F('trip').value = ''; moreSummary(); }
   // After this one is saved, the next provider's expense opens.
   if (rest.length) state.bkExpNext = () => bkOfferExpense(items, ids, tripId, date, rest, of);
   $('#dlgTitle').textContent = 'Add booking as expense' + (of > 1 ? ` (${of - rest.length} of ${of})` : '');

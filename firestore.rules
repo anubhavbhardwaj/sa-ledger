@@ -98,8 +98,9 @@ service cloud.firestore {
     // 'bookings' (the address booking emails are forwarded to), 'leave' (vacation, work-from-abroad days and travel budget per year),
     // 'goals' (monthly investing and emergency fund goals), 'tax' (workplaces, job ticket and tax rate for the Taxes view)
     // 'people' (names as in the passport, gender, email and phone, for checking forms from a photo)
-    // and 'envelopes' (envelope budgeting: budget accounts, starting money, your categories and envelopes, money assigned per month, targets,
-    // adjustments from reconciling, and which envelope a trip's spending goes to).
+    // 'envelopes' (envelope budgeting: budget accounts, starting money, your categories and envelopes, money assigned per month, targets,
+    // adjustments from reconciling, and which envelope a trip's spending goes to)
+    // and 'tripLive' (trips switched on with "On this trip now": per trip id, the day it went on, the day it ended, who and when).
     function validBudgets() {
       let d = request.resource.data;
       return d.keys().hasOnly(['items','total','updatedAt','updatedBy'])
@@ -154,6 +155,11 @@ service cloud.firestore {
         && (!('adjust' in d) || (d.adjust is list && d.adjust.size() <= 200))
         && (!('tripEnv' in d) || (d.tripEnv is map && d.tripEnv.size() <= 100));
     }
+    function validTripLive() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['trips','updatedAt','updatedBy']) && d.trips is map && d.trips.size() <= 40
+        && (!('updatedAt' in d) || str(d.updatedAt, 40)) && (!('updatedBy' in d) || str(d.updatedBy, 40));
+    }
     function validFxMonths() {
       let d = request.resource.data;
       return d.keys().hasOnly(['months','updatedAt','updatedBy']) && d.months is map;
@@ -170,7 +176,8 @@ service cloud.firestore {
         || (id == 'goals' && validGoals())
         || (id == 'tax' && validTax())
         || (id == 'people' && validPeople())
-        || (id == 'envelopes' && validEnvelopes()));
+        || (id == 'envelopes' && validEnvelopes())
+        || (id == 'tripLive' && validTripLive()));
     }
 
     // Office or home, day by day, for the commuting allowance. Document id is <user>_<YYYY-MM-DD>. The 9:00

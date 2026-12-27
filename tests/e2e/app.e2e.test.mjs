@@ -1853,3 +1853,47 @@ test('office trip paid back by work: owed, claimed, a smaller refund, your own c
   assert.match(t, /Office trip to Poland · \w+ '\d\d\s*–\s*−€80\s*−€80/, 'the 80 work doesn’t pay is overspent');
   await clean(app);
 });
+
+test('on this trip now: new expenses by its traveller go to the trip, imports dated during it too, End stops it', async () => {
+  const app = await openApp(), { page } = app, td = d(0), csvOf = rows => Buffer.from('date,amount,store,category,account,spender\n' + rows.join('\n'));
+  await app.seed({ accounts: { db: { name: 'Deutsche Bank', type: 'bank', currency: 'EUR', owner: 'Anubhav' } },
+    trips: { t1: { name: 'Lisbon', type: 'holiday', traveller: 'Anubhav', start: d(-2), end: d(3), createdAt: new Date().toISOString(), createdBy: 'anubhav' } } });
+  await app.go('trips'); await page.click('[data-trip="t1"]'); await page.waitForTimeout(200);
+  await page.click('#tripDetail [data-triplive="t1"]'); await page.waitForTimeout(300);
+  assert.equal((await dbDocs(app, 'settings')).find(x => x.id === 'tripLive')?.trips.t1.since, d(-2), 'from the first day, as the trip has begun');
+  assert.match(await app.text('#tripDetail .tdhead'), /On since [\s\S]*new expenses by Anubhav go to this trip[\s\S]*● On now · End/);
+  // The Add form starts on the trip and follows who spent it and when.
+  await page.click('#addBtn'); await page.waitForSelector('#dlg[open]'); await page.waitForTimeout(50);
+  assert.equal(await page.inputValue('#f-trip'), 't1');
+  assert.match(await app.text('#moreBtn'), /Lisbon/, 'shown in the More details summary');
+  await page.click('#moreBtn');
+  await page.selectOption('#f-spender', 'Sulekha'); assert.equal(await page.inputValue('#f-trip'), '', 'a trip for Anubhav alone leaves Sulekha’s spending as daily life');
+  await page.selectOption('#f-spender', 'Anubhav'); assert.equal(await page.inputValue('#f-trip'), 't1');
+  await page.fill('#f-date', d(-5)); await page.dispatchEvent('#f-date', 'change'); assert.equal(await page.inputValue('#f-trip'), '', 'before it was on');
+  await page.fill('#f-date', td); await page.dispatchEvent('#f-date', 'change'); assert.equal(await page.inputValue('#f-trip'), 't1');
+  await page.fill('#f-amount', '18'); await page.fill('#f-store', 'Time Out Market'); await page.fill('#f-category', 'Eating Out'); await page.fill('#f-account', 'Deutsche Bank');
+  await page.click('#saveBtn'); await page.waitForTimeout(400);
+  assert.equal((await dbDocs(app, 'expenses')).find(x => x.store === 'Time Out Market')?.tripId, 't1');
+  // Imported rows: Anubhav's from the trip's days go to it; Sulekha's and earlier ones don't.
+  await app.go('transactions');
+  await page.setInputFiles('#importFile', { name: 'trip.csv', mimeType: 'text/csv', buffer: csvOf([`${d(-1)},30,Tram 28,Transportation,Deutsche Bank,Anubhav`, `${d(-1)},12,Conad,Groceries,Deutsche Bank,Sulekha`, `${d(-9)},40,Rewe,Groceries,Deutsche Bank,Anubhav`]) });
+  await page.waitForTimeout(200);
+  assert.match(await app.text('#importBar'), /3 new expenses[\s\S]*1 go to Lisbon/);
+  await page.click('#impGo'); await page.waitForTimeout(400);
+  let ex = await dbDocs(app, 'expenses'); const trip = s => ex.find(x => x.store === s)?.tripId || '';
+  assert.deepEqual([trip('Tram 28'), trip('Conad'), trip('Rewe')], ['t1', '', '']);
+  // The banner ends it from any page: new expenses are daily life again, while a later import still finds the trip.
+  await app.go('overview');
+  assert.match(await app.text('#page-overview [data-livebar]'), /On a trip[\s\S]*Lisbon: new expenses by Anubhav go to it/);
+  await page.click('#page-overview [data-livebar] [data-triplive]'); await page.waitForTimeout(300);
+  assert.equal((await dbDocs(app, 'settings')).find(x => x.id === 'tripLive').trips.t1.until, td);
+  assert.equal(await page.isHidden('#page-overview [data-livebar]'), true);
+  await page.click('#addBtn'); await page.waitForSelector('#dlg[open]'); await page.waitForTimeout(50);
+  assert.equal(await page.inputValue('#f-trip'), '', 'ended: a new expense is daily life');
+  await page.keyboard.press('Escape'); await app.go('transactions');
+  await page.setInputFiles('#importFile', { name: 'late.csv', mimeType: 'text/csv', buffer: csvOf([`${d(-1)},9,Pastéis de Belém,Eating Out,Deutsche Bank,Anubhav`]) });
+  await page.waitForTimeout(200); await page.click('#impGo'); await page.waitForTimeout(400);
+  ex = await dbDocs(app, 'expenses');
+  assert.equal(trip('Pastéis de Belém'), 't1');
+  await clean(app);
+});
