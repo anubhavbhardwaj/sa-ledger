@@ -1523,6 +1523,21 @@ test('month estimate: entries already logged for later this month count, so it n
   await clean(app);
 });
 
+test('budget vs accounts: a payment logged for later this month is not "money the budget doesn’t count"', async () => {
+  const app = await openApp({ init: clockAt('2026-12-28T10:00:00') }), { page } = app, now = '2026-12-27T10:00:00Z';
+  await app.seed({ accounts: { db: { name: 'Deutsche Bank', type: 'bank', currency: 'EUR', owner: 'Anubhav', createdAt: '2026-11-01' } },
+    checkins: { c1: { accountId: 'db', date: '2026-12-27', balance: 2000, createdAt: now } },
+    expenses: { r: { amount: 860, date: '2026-12-29', store: 'Landlord', category: 'Rent', account: 'Deutsche Bank', spender: 'Anubhav', createdAt: now } },
+    settings: { envelopes: { start: '2026-12-01', accounts: ['Deutsche Bank'], opening: 2000, openingBy: { 'Deutsche Bank': 2000 }, trips: true,
+      groups: [{ id: 'g', name: 'Fixed', envs: [{ id: 'rent', name: 'Rent', src: ['Rent'] }] }], assigned: { '2026-12': { rent: 860 } }, targets: {} } } });
+  await page.waitForTimeout(300); await app.go('budget'); await page.waitForTimeout(200);
+  const t = await envText(app);
+  assert.match(t, /Ready to Assign\s*€1,140\.00/);
+  assert.doesNotMatch(t, /than the budget counts/, 'the €860 leaves on the 29th: balances and budget agree');
+  assert.match(t, /Left after envelopes\s*Anubhav\s*€1,140/, 'what’s left counts the rent as gone too');
+  await clean(app);
+});
+
 test('to book: once the day it was for has passed, it stops showing as overdue and leaves Coming up', async () => {
   const app = await openApp({ mobile: true, init: clockAt('2026-12-28T10:00:00') }), { page } = app, now = '2026-12-01T10:00:00Z';
   await app.seed({ trips: { h: { name: 'Lisbon trip', type: 'holiday', traveller: 'Both', start: '2026-12-25', end: '2027-01-01', createdAt: now } },

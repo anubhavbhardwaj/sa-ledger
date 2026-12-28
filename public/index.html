@@ -4125,12 +4125,15 @@ function budgetGap(){
   // Assign" would be the wrong fix (the alert above it offers the right one).
   if (goneAccounts().length) return null;
   const B = envRows(cm); if (B.before) return null;
+  // The budget counts every entry in this month, also those dated later (rent logged for the 29th), so the balances are
+  // taken at the end of the month too: otherwise a payment logged ahead shows up as money the budget doesn't count.
+  const [gy, gm] = cm.split('-').map(Number), end = new Date(Date.UTC(gy, gm, 0)).toISOString().slice(0, 10);
   let cash = 0;
   const day = addDays(cfg.start, -1), saved = n => { const k = Object.keys(cfg.openingBy || {}).find(x => x.toLowerCase() === n.toLowerCase()); return k === undefined ? null : +cfg.openingBy[k] || 0; };
   for (const name of cfg.accounts || []){
     const a = accOf(name); if (!a || a.type === 'card') continue;
     if ((a.currency || 'EUR') !== 'EUR' && !state.fxLatest[a.currency]) return null;
-    const e = estimate(a); if (!e) continue;
+    const e = estimate(a, end); if (!e) continue;
     // No balance ever logged: its real balance is unknown, so take the budget's starting amount plus the entries since.
     if (e.base.virtual){ const e0 = estimate(a, day), at0 = e0 ? toEur(a, e0.balance) : 0, sv = saved(a.name);
       if (sv === null && !Object.keys(cfg.openingBy || {}).length) return null;   // an older setup without per-account amounts: can't tell
@@ -4203,12 +4206,14 @@ function envKpi(){
 // Where each of you stands: the balance of your own accounts in the budget (bank minus what your cards owe), and of the
 // shared ones (Wise Common) as Common, at the end of the month shown, or today for this month and months ahead.
 function envWho(m, B0){
-  const cm = thisMonth(), [y, mo] = m.split('-').map(Number), asOf = m < cm ? new Date(Date.UTC(y, mo, 0)).toISOString().slice(0, 10) : today(), out = {};
+  // Balances at the end of the month shown: the envelopes count everything logged in it, also what's dated later this
+  // month (rent logged for the 29th). For this month that's today's balance plus what's logged ahead.
+  const cm = thisMonth(), [y, mo] = m.split('-').map(Number), end = new Date(Date.UTC(y, mo, 0)).toISOString().slice(0, 10), asOf = m < cm ? end : today(), out = {};
   const B = B0 || envRows(m), tripOwner = id => { const t = state.tripMap[id]; return t && PEOPLE.includes(t.traveller) ? t.traveller : 'Both'; };
   const cfg = state.envCfg, slot = p => (out[p] ||= { cash: 0, cards: 0, n: 0, noRate: false });
   for (const name of cfg.accounts || []){
     const a = accOf(name); if (!a || !['Anubhav', 'Sulekha', 'Shared'].includes(a.owner)) continue;
-    const e = estimate(a, asOf); if (!e) continue;
+    const e = estimate(a, m < cm ? asOf : end); if (!e) continue;
     const v = toEur(a, e.balance), o = slot(a.owner);
     if ((a.currency || 'EUR') !== 'EUR' && !state.fxLatest[a.currency]) o.noRate = true;
     o.n++;
@@ -4253,7 +4258,7 @@ function envWhoHtml(m, B){
       <span class="k sm">bank − cards</span>${ppl.map(p => `<span class="sm">${eur0.format(W.who[p].cash)}${Math.abs(W.who[p].cards) > 0.5 ? ' − ' + eur0.format(W.who[p].cards) : ''}</span>`).join('')}
       <span class="k">In envelopes</span>${ppl.map(p => `<span>${(W.who[p].set || 0) > 0.5 ? '−' + eur0.format(W.who[p].set) : '–'}</span>`).join('')}
       <span class="k tot">Left</span>${ppl.map(p => `<span class="tot ${left(p) < -0.5 ? 'neg' : ''}">${m0(left(p))}</span>`).join('')}
-    </div><p class="rwnote">Accounts in the budget, ${W.past ? 'at the end of the month' : 'today'}; envelopes count for whoever owns them${rate ? ' · *rupee rate loading' : ''}.</p></details>${W.past || rate ? '' : whoMoves(W, ppl, left)}`;
+    </div><p class="rwnote">Accounts in the budget, ${W.past ? 'at the end of the month' : 'today, with anything logged for later this month'}; envelopes count for whoever owns them${rate ? ' · *rupee rate loading' : ''}.</p></details>${W.past || rate ? '' : whoMoves(W, ppl, left)}`;
 }
 function renderEnvelopes(el){
   const m = envMonthSel(), cfg = state.envCfg;
