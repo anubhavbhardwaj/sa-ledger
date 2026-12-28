@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ccKey, CC_UNKNOWN, norm, spendingStats, budgetMonth, committedBy, SAVE_A, SAVE_S, transferSources, TO, groupRows, assignTargets, setAssigned, moveAssigned, makeBudget, unassignedSources, allSources, tripKey, SAVE_KEY, NONE_KEY, monthsBetween, srcLabel } from '../../public/envelopes.js';
+import { renameAccount, ccKey, CC_UNKNOWN, norm, spendingStats, budgetMonth, committedBy, SAVE_A, SAVE_S, transferSources, TO, groupRows, assignTargets, setAssigned, moveAssigned, makeBudget, unassignedSources, allSources, tripKey, SAVE_KEY, NONE_KEY, monthsBetween, srcLabel } from '../../public/envelopes.js';
 
 const cfg = () => ({ start: '2026-10-10', accounts: ['Deutsche Bank', 'Wise Common', 'Wise Sulekha', 'DB Card', 'IDFC Card'], opening: 2000, trips: true,
   groups: [
@@ -226,4 +226,19 @@ test('reimbursed office trips: owed, received and your own cost; the budget wait
   assert.equal(t.available, 0, '−440 waited for, +440 back; the 80 beyond it came out of November’s Ready to Assign');
   assert.equal(nov.ready, 1000 - 80, 'the refund isn’t income for Ready to Assign');
   assert.equal(nov.overspentLast, 80);
+});
+
+test('renaming an account: the budget follows it, so the account and its starting amount stay in', () => {
+  const cfg = { start: '2026-10-01', accounts: ['Deutsche Bank', 'Wise Sulekha'], excluded: ['wise sulekha'], opening: 6842.09,
+    openingBy: { 'Deutsche Bank': 2445.09, 'Wise Sulekha': 4397 }, groups: [{ id: 'g', name: 'Savings', envs: [{ id: 'e', name: 'To Sulekha', src: ['→Wise Sulekha', 'Gift'] }] }] };
+  const p = renameAccount(cfg, 'Wise Sulekha', 'Wise - Sulekha');
+  assert.deepEqual(p.accounts, ['Deutsche Bank', 'Wise - Sulekha']);
+  assert.deepEqual(p.excluded, ['Wise - Sulekha']);
+  assert.deepEqual(p.openingBy, { 'Deutsche Bank': 2445.09, 'Wise - Sulekha': 4397 });
+  assert.deepEqual(p.groups[0].envs[0].src, ['→Wise - Sulekha', 'Gift']);
+  // Ready to Assign is the same before and after: the entries were renamed too.
+  const acc = () => ({ type: 'bank' }), items = [{ date: '2026-10-05', amount: 100, category: 'Gift', account: 'Wise Sulekha' }];
+  const before = budgetMonth(cfg, '2026-10', { items, acc, now: '2026-10' }), after = budgetMonth({ ...cfg, ...p }, '2026-10', { items: items.map(i => ({ ...i, account: 'Wise - Sulekha' })), acc, now: '2026-10' });
+  assert.equal(after.ready, before.ready);
+  assert.equal(renameAccount(cfg, 'Revolut', 'Revolut EUR'), null, 'an account the budget doesn’t use changes nothing');
 });

@@ -44,6 +44,9 @@ test('evening reminder: quiet when the day is logged and nothing waits', () => {
   assert.match(dailyMessage('Anubhav', { added: 0, inbox: 2, bookings: 0 }).body, /2 captured payments/);
   const due = dueLines([{ what: 'Hotel', tripId: 't', byDate: '2026-10-17', done: false }], { t: { name: 'Rome' } }, '2026-10-16');
   assert.deepEqual(due, ['Hotel (Rome) by tomorrow']);
+  // Overdue still nags until the day it was for; after that there's nothing left to book.
+  const late = [{ what: 'Dinner', tripId: 't', forDate: '2026-10-20', byDate: '2026-10-10', done: false }, { what: 'Boat', tripId: 't', forDate: '2026-10-15', byDate: '2026-10-01', done: false }];
+  assert.deepEqual(dueLines(late, { t: { name: 'Rome' } }, '2026-10-16'), ['Dinner (Rome) is overdue']);
 });
 
 test('evening reminder: the budget’s news of the day (an envelope gone overspent today, money that came in), once', () => {

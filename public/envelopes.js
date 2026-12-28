@@ -286,3 +286,17 @@ export function moveAssigned(cfg, month, from, to, amount){
   if (to !== 'ready') cur[to] = r2((+cur[to] || 0) + v);
   return { ...(cfg.assigned || {}), [month]: cur };
 }
+// An account renamed: the budget refers to accounts by name (its accounts, the ones left out, each account's starting
+// amount, envelopes taking "Transfers to …"), so they follow the new name. Without this the account silently drops out
+// of the budget and its starting amount with it. Returns the changed fields, or null when the budget doesn't use it.
+export function renameAccount(cfg, from, to){
+  if (!cfg || !from || !to || from === to) return null;
+  const o = norm(from), rn = n => norm(n) === o ? to : n, patch = {};
+  if ((cfg.accounts || []).some(n => norm(n) === o)) patch.accounts = [...new Set(cfg.accounts.map(rn))];
+  if ((cfg.excluded || []).some(n => norm(n) === o)) patch.excluded = [...new Set(cfg.excluded.map(rn))];
+  if (cfg.openingBy && Object.keys(cfg.openingBy).some(k => norm(k) === o)) patch.openingBy = Object.fromEntries(Object.entries(cfg.openingBy).map(([k, v]) => [rn(k), v]));
+  const s = norm(TO + from);
+  if ((cfg.groups || []).some(g => (g.envs || []).some(e => (e.src || []).some(x => norm(x) === s))))
+    patch.groups = cfg.groups.map(g => ({ ...g, envs: (g.envs || []).map(e => (e.src || []).some(x => norm(x) === s) ? { ...e, src: e.src.map(x => norm(x) === s ? TO + to : x) } : e) }));
+  return Object.keys(patch).length ? patch : null;
+}

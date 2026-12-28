@@ -21,10 +21,11 @@ function midnight(now) {
   return new Date(day + 'T00:00:00Z');
 }
 
-// "Return flight (Munich visit) by tomorrow" for things to book that are due within 3 days or overdue.
+// "Return flight (Munich visit) by tomorrow" for things to book that are due within 3 days or overdue; not once the
+// day it was for has passed (nothing left to book then).
 export function dueLines(toBook, trips, today) {
   const add = (d, k) => { const x = new Date(d + 'T12:00:00Z'); x.setUTCDate(x.getUTCDate() + k); return x.toISOString().slice(0, 10); };
-  return toBook.filter(x => !x.done && x.byDate && x.byDate <= add(today, 3) && trips[x.tripId])
+  return toBook.filter(x => !x.done && x.byDate && x.byDate <= add(today, 3) && !(x.forDate && x.forDate < today) && trips[x.tripId])
     .sort((a, b) => a.byDate.localeCompare(b.byDate))
     .map(x => `${x.what} (${trips[x.tripId].name}) ${x.byDate < today ? 'is overdue' : x.byDate === today ? 'by today' : x.byDate === add(today, 1) ? 'by tomorrow' : 'by ' + x.byDate.slice(8) + '.' + x.byDate.slice(5, 7) + '.'}`);
 }

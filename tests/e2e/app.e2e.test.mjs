@@ -795,6 +795,39 @@ test('envelopes: a start day mid-month leaves earlier spending out, says so, and
   await clean(app);
 });
 
+test('budget accounts by name: a rename carries into the budget, and one lost to an older rename gets a one-tap fix', async () => {
+  const app = await openApp(), { page } = app, m = month(0), now = new Date().toISOString();
+  await app.seed({
+    accounts: { db: { name: 'Deutsche Bank', type: 'bank', currency: 'EUR', owner: 'Anubhav', createdAt: m + '-01' },
+      ws: { name: 'Wise - Sulekha', type: 'bank', currency: 'EUR', owner: 'Sulekha', createdAt: m + '-01' } },
+    expenses: { e1: { amount: 50, date: m + '-03', store: 'Coop', category: 'Groceries', account: 'Wise - Sulekha', spender: 'Sulekha', createdAt: now } },
+    // Renamed before renames reached the budget: the budget still says "Wise Sulekha".
+    settings: { envelopes: { start: m + '-01', accounts: ['Deutsche Bank', 'Wise Sulekha'], opening: 1500, openingBy: { 'Deutsche Bank': 1000, 'Wise Sulekha': 500 }, trips: true,
+      groups: [{ id: 'g', name: 'Daily', envs: [{ id: 'food', name: 'Groceries', src: ['Groceries'] }] }], assigned: {}, targets: {} } } });
+  await page.waitForTimeout(300); await app.go('budget'); await page.waitForTimeout(150);
+  let t = await envText(app);
+  assert.match(t, /Wise Sulekha is in the budget \(starting with €500\.00\), but no account has that name any more, so nothing on it counts\. Is it Wise - Sulekha\?/);
+  assert.match(t, /Groceries \+€50 outside\s*–\s*–\s*€0/, 'the €50 on her account is outside the budget');
+  assert.doesNotMatch(t, /Take €500 from Ready to Assign/, 'no wrong fix offered while an account is lost');
+  await page.click('[data-envrename]'); await page.waitForTimeout(250);
+  let env = (await dbDocs(app, 'settings')).find(x => x.id === 'envelopes');
+  assert.deepEqual([env.accounts, env.openingBy], [['Deutsche Bank', 'Wise - Sulekha'], { 'Deutsche Bank': 1000, 'Wise - Sulekha': 500 }]);
+  t = await envText(app);
+  assert.doesNotMatch(t, /no account has that name/);
+  assert.match(t, /Ready to Assign\s*€1,500\.00/); assert.match(t, /Groceries\s*–\s*−€50\s*−€50/, 'her spending counts again');
+  // Renaming an account now: entries and the budget follow.
+  await app.go('wealth'); await page.waitForTimeout(150); await page.click('[data-wv="cash"]'); await page.waitForTimeout(150);
+  await page.click('#accList [data-acc="db"]'); await page.waitForTimeout(150);
+  await page.click('#accDetail [data-editacc="db"]'); await page.waitForSelector('#accDlg[open]');
+  await page.fill('#a-name', 'DB Giro'); await page.click('#accSave'); await page.waitForTimeout(300);
+  env = (await dbDocs(app, 'settings')).find(x => x.id === 'envelopes');
+  assert.deepEqual([env.accounts, env.openingBy, env.opening], [['DB Giro', 'Wise - Sulekha'], { 'DB Giro': 1000, 'Wise - Sulekha': 500 }, 1500]);
+  await app.go('budget'); await page.waitForTimeout(150);
+  t = await envText(app);
+  assert.match(t, /Ready to Assign\s*€1,500\.00/); assert.doesNotMatch(t, /no account has that name/);
+  await clean(app);
+});
+
 test('envelopes: trip spending can go to your own Trips category instead of one envelope per trip', async () => {
   const app = await openApp(), { page } = app, m = month(0), now = new Date().toISOString();
   await app.seed({
@@ -1461,6 +1494,44 @@ test('Coming up: a flight with its pass shows once, with the route, arrival and 
   const [h, n] = await Promise.all(['#page-overview .pagehead', '#nextUp'].map(s => page.$eval(s, e => e.getBoundingClientRect().top)));
   assert.ok(h < n, 'Overview title above Coming up');
   assert.match(await app.text('#kpis'), /INCOME|Income/);
+  await clean(app);
+});
+
+// The phone's clock set to a fixed moment (it keeps ticking from there).
+const clockAt = iso => `(() => { const D = Date, off = new D('${iso}') - D.now();
+  class F extends D { constructor(...a){ a.length ? super(...a) : super(D.now() + off); } static now(){ return D.now() + off; } }
+  window.Date = F; })();`;
+
+test('month estimate: entries already logged for later this month count, so it never reads below Spent', async () => {
+  const app = await openApp({ mobile: true, init: clockAt('2026-12-28T10:00:00') }), { page } = app;
+  const ex = (amount, date, store, category) => ({ amount, date, store, category, account: 'DKB', spender: 'Anubhav', createdAt: '2026-12-01T10:00:00Z' });
+  await app.seed({ expenses: { a: ex(100, '2026-12-05', 'Rewe', 'Groceries'), b: ex(50, '2026-12-10', 'Pizzeria', 'Eating Out'),
+    c: ex(400, '2026-12-30', 'Hotel Roma', 'Accommodation'), e: ex(80, '2026-12-31', 'Trenitalia', 'Transportation') } });
+  await page.waitForTimeout(300);
+  const k = await app.text('#kpis');
+  assert.match(k, /Spent\s*€630\.00/);
+  assert.match(k, /Includes €480 logged for later in Dec/);
+  // €150 so far + €480 logged ahead + €150/28 a day for the 3 days left (≈ €16); the range is only on the day-to-day part.
+  assert.match(k, /Heading for ~€646 by 31 Dec \(€641 to €651\)/);
+  await page.click('[data-fcopen]'); await page.waitForTimeout(150);
+  const b = await app.text('#fcBody');
+  assert.match(b, /Spent so far\s*1 to 28 Dec\s*€150/);
+  assert.match(b, /Already logged for later in Dec\s*Hotel Roma\s*Accommodation · 30 Dec\s*€400\s*Trenitalia\s*Transportation · 31 Dec\s*€80/);
+  assert.match(b, /€5\.36 a day × 3 days\s*pace from this month so far\s*€16/, 'no "blended with this month so far" when there is no history to blend');
+  assert.match(b, /Month-end estimate\s*likely €641 to €651\s*~€646/);
+  assert.match(await app.text('#fcTitle'), /heading for ~€646/);
+  await clean(app);
+});
+
+test('to book: once the day it was for has passed, it stops showing as overdue and leaves Coming up', async () => {
+  const app = await openApp({ mobile: true, init: clockAt('2026-12-28T10:00:00') }), { page } = app, now = '2026-12-01T10:00:00Z';
+  await app.seed({ trips: { h: { name: 'Lisbon trip', type: 'holiday', traveller: 'Both', start: '2026-12-25', end: '2027-01-01', createdAt: now } },
+    toBook: { x1: { tripId: 'h', what: 'Tapas bar', type: 'restaurant', forDate: '2026-12-25', byDate: '2026-12-11', done: false, createdAt: now },
+      x2: { tripId: 'h', what: 'Boat tour', type: 'event', forDate: '2026-12-31', byDate: '2026-12-20', done: false, createdAt: now } } });
+  await page.waitForTimeout(300);
+  const t = await app.text('#nextUp');
+  assert.match(t, /Book Boat tour for Lisbon trip \(31 Dec\) · 8 days overdue/, 'still to come: still nags');
+  assert.doesNotMatch(t, /Tapas bar/, 'its day has passed: nothing left to book');
   await clean(app);
 });
 
