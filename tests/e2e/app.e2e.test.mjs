@@ -460,6 +460,36 @@ test('bookings: a large camera photo is scaled down and read', async () => {
   await clean(app);
 });
 
+test('bookings: a ride read with one time is flagged when reviewing, with a one-tap fix, and on the saved booking', async () => {
+  const app = await openApp({ mobile: true, init: clockAt('2026-12-29T10:00:00') }), { page } = app;
+  await page.route('http://app.test/api/extract', r => r.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ bookings: [
+    { type: 'train', title: 'OUIGO 06536 Córdoba → Sevilla', number: '06536', start: '2026-12-30T16:10', from: 'Córdoba', to: 'Sevilla - Santa Justa', timeHint: '15:17', codes: [] }] }) }));
+  await app.go('trips'); await page.click('#page-trips [data-addbk]'); await page.waitForSelector('#bkDlg[open]');
+  await page.evaluate(async () => {
+    const c = document.createElement('canvas'); c.width = 400; c.height = 300; const b = await new Promise(r => c.toBlob(r, 'image/png')), dt = new DataTransfer();
+    dt.items.add(new File([b], 'ticket.png', { type: 'image/png' })); const inp = document.getElementById('bkCam'); inp.files = dt.files; inp.dispatchEvent(new Event('change'));
+  });
+  await page.waitForFunction(() => /OUIGO/.test(document.getElementById('bkReview')?.textContent || ''), null, { timeout: 20000 });
+  assert.match(await app.text('#bkReview'), /⚠ Only one time was read: 16:10\. The ticket also shows 15:17: if that's when it leaves, 16:10 is the arrival\./);
+  await page.click('[data-bktimes]'); await page.waitForTimeout(150);
+  assert.deepEqual(await page.evaluate(() => ['st', 'ed', 'et'].map(k => document.querySelector(`#bkReview [data-k="${k}"]`).value)), ['15:17', '2026-12-30', '16:10']);
+  assert.doesNotMatch(await app.text('#bkReview'), /Only one time was read/);
+  await page.keyboard.press('Escape'); await page.waitForTimeout(150);
+  // A ride saved earlier with one time: the booking says which time is missing, and the itinerary flags it.
+  await app.seed({ bookings: { b1: { type: 'train', title: 'OUIGO 06536 Córdoba → Sevilla', start: '2026-12-30T16:10', from: 'Córdoba', to: 'Sevilla - Santa Justa', createdAt: '2026-10-25T12:00:00Z' },
+    b2: { type: 'train', title: 'AVE Sevilla → Córdoba', start: '2026-12-30T08:32', end: '2026-12-30T09:13', from: 'Sevilla', to: 'Córdoba', createdAt: '2026-10-25T12:00:00Z' } } });
+  await app.go('overview'); await page.waitForTimeout(300);
+  const up = await app.text('#nextUp');
+  assert.match(up, /OUIGO 06536 Córdoba → Sevilla⚠ check the time on the ticket · Córdoba → Sevilla/);
+  assert.doesNotMatch(up.slice(up.indexOf('AVE'), up.indexOf('OUIGO', up.indexOf('AVE'))), /⚠/, 'both times saved: no warning');
+  await page.click('#nextUp [data-bkopen="b1"]'); await page.waitForTimeout(200);
+  const v = await app.text('#bkvBody');
+  assert.match(v, /Departs\s*Wed 30 Dec 16:10 · Córdoba/);
+  assert.match(v, /Arrives\s*time not saved · Sevilla - Santa Justa/);
+  assert.match(v, /⚠ Only one time was read from the ticket: make sure 16:10 is the departure, not the arrival\./);
+  await clean(app);
+});
+
 test('sync watchdog: data that stays "not live" gets two reconnects, then safe mode', async () => {
   const app = await openApp({ init: 'window.__staleMs = 300; window.__offline = true;' }), { page } = app;
   await app.seed({ expenses: { e1: { amount: 1, date: d(0), store: 'X', category: 'Groceries', account: 'DKB', spender: 'Anubhav', createdAt: 'x' } } });

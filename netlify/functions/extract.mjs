@@ -40,6 +40,12 @@ Fields (omit a field or use null when the document does not say; never invent):
   currency: ISO code of that price, e.g. "EUR"
   codes: array of indexes of the scanned codes (listed below the document) that belong to this booking
 Dates: the year may be missing in boarding passes; infer it from the document date. Times stay in local time; no time zones.
+Flights, trains, buses and ferries: "start" is the DEPARTURE time at "from", "end" the ARRIVAL time at "to". Tickets print both,
+usually the departure first, next to the departure station or airport, and the arrival next to the destination (e.g. "15:17 Córdoba"
+then "16:10 Sevilla": start 15:17, end 16:10). Never put the arrival time in "start". Fill both whenever the ticket shows two times.
+If only one time is printed and you can't tell which it is, put the date alone in "start" rather than guess.
+Seat tables often print labels and values apart (e.g. "COACH DECK SEAT" then "8 Earth 9A"): pair them, e.g. seat "Coach 8, seat 9A";
+with several travellers give each one's seat.
 Barcode values of boarding passes (BCBP, starting with "M1") encode name, PNR, from/to airports, flight number and seat; use them.
 If the document is not a booking at all, return {"bookings":[]}.`;
 
@@ -90,7 +96,7 @@ export async function handle(req, { env = process.env, verify = verifyToken, fet
     if (parsed) break;
   }
   if (!parsed) return json(502, { error: 'The AI couldn’t read this (' + last + '). Try again, or add the details by hand.' });
-  return json(200, { bookings: clean(parsed.bookings, codes.length) });
+  return json(200, { bookings: clean(parsed.bookings, codes.length, text) });
 }
 
 // The first {...} in a model answer, parsed (models sometimes wrap JSON in text or code fences); null if none.
@@ -105,8 +111,28 @@ export function parseObj(t){
 const s = (v, n) => (typeof v === 'string' || typeof v === 'number') && String(v).trim() ? String(v).trim().slice(0, n) : undefined;
 const dt = v => { const x = s(v, 25); if (!x) return undefined; const m = x.match(/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}))?/); return m ? m[1] + (m[2] ? 'T' + m[2] : '') : undefined; };
 
+const MOVES = ['flight', 'train', 'bus', 'ferry'];
+// Times printed in the document, "HH:MM" (24-hour), in order of appearance, each once.
+// (Colons only: "17.00" is far more often a price than a time.)
+export const docTimes = text => [...new Set((String(text || '').match(/(?<![\d:.,])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])/g) || [])
+  .map(t => t.padStart(5, '0')))];
+// A ride read with one time only: the one time may well be the arrival (it happened: a train read as leaving at its
+// arrival time). When the document shows an earlier time on the same day, return it as the likely departure, so the app
+// can ask; 'none' when the ride has no time at all.
+export function timeHint(b, times, rides = 1){
+  if (!MOVES.includes(b.type) || !b.start) return undefined;
+  if (b.start.length <= 10) return 'none';
+  if (b.end && b.end.length > 10) return undefined;
+  const st = b.start.slice(11, 16), m = t => +t.slice(0, 2) * 60 + +t.slice(3, 5);
+  // Only for a document with this one ride: with several, other rides' times would be mistaken for its departure.
+  if (rides !== 1) return 'one';
+  const earlier = times.filter(t => m(t) < m(st) && m(st) - m(t) <= 12 * 60).sort((x, y) => m(y) - m(x));
+  return earlier[0] || 'one';
+}
+
 // Keep only well-formed fields, so the app can save them as they are.
-export function clean(list, nCodes = 0) {
+export function clean(list, nCodes = 0, text = '') {
+  const times = docTimes(text), rides = (Array.isArray(list) ? list : []).filter(b => b && MOVES.includes(b.type)).length;
   return (Array.isArray(list) ? list : []).slice(0, 20).map(b => {
     if (!b || typeof b !== 'object') return null;
     const o = {
@@ -120,7 +146,9 @@ export function clean(list, nCodes = 0) {
       codes: Array.isArray(b.codes) ? [...new Set(b.codes.map(Number).filter(i => Number.isInteger(i) && i >= 0 && i < nCodes))] : [],
     };
     if (o.travellers && !o.travellers.length) delete o.travellers;
-    if (o.end && o.start && o.end < o.start) delete o.end;
+    // Arrival before departure on a ride: the two were swapped. Otherwise an end before the start is dropped.
+    if (o.end && o.start && o.end < o.start){ if (MOVES.includes(o.type) && o.end.length > 10 && o.start.length > 10) [o.start, o.end] = [o.end, o.start]; else delete o.end; }
+    o.timeHint = timeHint(o, times, rides);
     if (!o.title) o.title = [o.number || o.provider, o.from && o.to ? o.from + ' → ' + o.to : o.to || o.address].filter(Boolean).join(' ') || 'Booking';
     for (const k of Object.keys(o)) if (o[k] === undefined) delete o[k];
     return o;

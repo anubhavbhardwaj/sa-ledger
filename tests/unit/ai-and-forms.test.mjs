@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { handle as tripAi } from '../../netlify/functions/trip-ai.mjs';
 import { clean as cleanToBook, handle as toBook } from '../../netlify/functions/tobook.mjs';
 import { clean as cleanBooking } from '../../netlify/functions/extract.mjs';
+import { pageText } from '../../public/pdftext.js';
 import { message as dailyMessage, dueLines, moneyLines } from '../../netlify/functions/daily.mjs';
 import { verify, req, fakeGroq } from '../support/fakes.mjs';
 
@@ -38,6 +39,29 @@ test('booking extraction: only well-formed fields survive', () => {
   assert.equal(b.currency, 'EUR');
   assert.deepEqual(b.codes, [0]);
   assert.ok(b.title);
+});
+test('booking extraction: a ride read with one time flags the earlier time on the ticket as the likely departure', () => {
+  // As the OUIGO ticket reads: departure and arrival each by their station, then the price.
+  const text = '30.12.2026 TRAIN No. 06536 COACH DECK SEAT 8 Earth 9A 15:17 Córdoba - Julio Anguita 16:10 Sevilla - Santa Justa 5 min. before departure: boarding closes. Price: EUR 17.00';
+  const [b] = cleanBooking([{ type: 'train', number: '06536', start: '2026-12-30T16:10', from: 'Córdoba', to: 'Sevilla - Santa Justa' }], 0, text);
+  assert.equal(b.timeHint, '15:17', 'the ticket shows 15:17 too: likely the departure');
+  const [ok] = cleanBooking([{ type: 'train', start: '2026-12-30T15:17', end: '2026-12-30T16:10' }], 0, text);
+  assert.equal(ok.timeHint, undefined, 'both times read: nothing to ask');
+  const [sw] = cleanBooking([{ type: 'train', start: '2026-12-30T16:10', end: '2026-12-30T15:17' }], 0, text);
+  assert.deepEqual([sw.start, sw.end], ['2026-12-30T15:17', '2026-12-30T16:10'], 'arrival before departure: swapped');
+  assert.equal(cleanBooking([{ type: 'flight', start: '2027-01-01', end: '2027-01-01T22:40' }], 0, 'IB1315 22:40')[0].timeHint, 'none', 'no departure time at all');
+  const two = cleanBooking([{ type: 'train', start: '2026-12-30T16:10' }, { type: 'train', start: '2027-01-01T12:25', end: '2027-01-01T15:03' }], 0, text + ' 12:25 15:03');
+  assert.equal(two[0].timeHint, 'one', 'several rides: no guessing which time is whose, just a warning');
+  assert.equal(cleanBooking([{ type: 'hotel', start: '2026-12-30T15:00' }], 0, text)[0].timeHint, undefined, 'only rides');
+  assert.equal(cleanBooking([{ type: 'train', start: '2026-12-30T16:10' }], 0, 'Total 12.50 EUR, 16:10 Sevilla')[0].timeHint, 'one', 'a price is not a time');
+});
+test('PDF text in reading order: the departure time comes out by the departure station, the seat by its label', () => {
+  // Drawn in this order by the file (arrival first, seat table last); positions as on the ticket (y grows upwards).
+  const it = (str, x, y, w = 40, h = 10) => ({ str, transform: [1, 0, 0, h, x, y], width: w, height: h });
+  const t = pageText([it('16:10', 90, 548, 25), it('Sevilla - Santa Justa', 125, 548, 90), it('15:17', 90, 600, 25), it('Córdoba - Julio Anguita', 125, 600, 95),
+    it('COACH', 330, 640, 30, 8), it('SEAT', 420, 640, 22, 8), it('8', 340, 625, 6, 8), it('9A', 425, 625, 12, 8), it(' ', 0, 0)]);
+  assert.equal(t, 'COACH | SEAT\n8 | 9A\n15:17 Córdoba - Julio Anguita\n16:10 Sevilla - Santa Justa');
+  assert.equal(pageText([]), '');
 });
 test('evening reminder: quiet when the day is logged and nothing waits', () => {
   assert.equal(dailyMessage('Anubhav', { added: 3, inbox: 0, bookings: 0 }), null);

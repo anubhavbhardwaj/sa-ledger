@@ -435,6 +435,7 @@ label.f .combo > input{padding-right:30px!important;background-image:linear-grad
 .pbadge[hidden]{display:none}
 .pm-alert span{color:var(--warn);font-weight:600}
 .bkmatch{margin:0;font-size:13px;color:var(--accent);background:var(--accent-soft);padding:6px 10px;border-radius:8px}
+.bkwarn{margin:0;font-size:13px;color:var(--warn);background:var(--warn-soft);padding:6px 10px;border-radius:8px}.bkwarn b{color:var(--ink)}.bkwarn .btn{margin-top:6px}
 .bkcard .hd select{font:inherit;font-size:13px;padding:4px 6px;border-radius:8px;border:1px solid var(--line);background:var(--surface);color:var(--ink)}
 .bkact{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:10px 12px;border-radius:10px;background:var(--accent-soft);margin-bottom:8px;font-size:14px}
 .bkact.warn{background:var(--warn-soft)}
@@ -1651,6 +1652,7 @@ label.f input,label.f select{min-width:0;max-width:100%;border:1px solid var(--l
 
 <script type="module">
 import { decodeBCBP } from "./bcbp.js";
+import { pageText } from "./pdftext.js";
 import { detectRecurring, backtest as recurBacktest } from "./recur.js";
 import { checkPhoto, passportAlerts, human as humanDate } from "./verify.js";
 import { formPayload, peopleText, bookmarklet, FILLER_VERSION } from "./fill.js";
@@ -7654,7 +7656,8 @@ async function readBlob(blob, name){
     let text = '', first = null; const codes = [];
     for (let p = 1; p <= Math.min(pdf.numPages, 8); p++){
       const page = await pdf.getPage(p);
-      text += (await page.getTextContent()).items.map(i => (i.str || '') + (i.hasEOL ? '\n' : ' ')).join('') + '\n\n';
+      // In reading order, so a ticket's departure time sits by the departure station (not after the arrival).
+      text += pageText((await page.getTextContent()).items) + '\n\n';
       const c = await renderPage(page, 1600);
       if (p === 1) first = c;
       codes.push(...await findCodes(c, p));
@@ -7854,6 +7857,7 @@ function bkReviewRender(){
     return `<div class="bkcard ${b.on === false ? 'off' : ''}" data-bi="${i}">
       <div class="hd"><label>${m ? '' : head}<span>${(BK_TYPES[b.type] || BK_TYPES.other)[0]} ${esc(b.title || 'Booking')}</span></label>${m ? head : ''}</div>
       ${m ? `<p class="bkmatch">${b.act === 'merge' ? `Already saved${m.tripId && state.tripMap[m.tripId] ? ' in ' + esc(state.tripMap[m.tripId].name) : ''}. ${ch.length ? 'Adds ' + esc(ch.join(', ')) + '.' : 'Nothing new in this one.'}` : b.act === 'new' ? 'A second, separate booking will be saved.' : 'Not saved.'}</p>` : ''}
+      ${bkTimeWarn(b, i)}
       ${m && b.act === 'merge' ? '<details class="bkmore"><summary>Check what it read</summary>' : ''}<div class="fields">
         <label class="f">Type<select data-k="type">${opts(b.type, Object.entries(BK_TYPES).map(([k, [ic, l]]) => [k, ic + ' ' + l]))}</select></label>
         ${inp(b, 'ref', 'Booking reference')}
@@ -7929,6 +7933,9 @@ $('#bkReview').addEventListener('change', e => {
 });
 $('#bkReview').addEventListener('click', e => {
   if (e.target.closest('[data-bkretry]')){ state.bk.retry?.(); return; }
+  const sw = e.target.closest('[data-bktimes]');
+  if (sw){ bkCollect(); const [i, dep] = sw.dataset.bktimes.split('|'), b = state.bk.items[+i], [d, arr] = splitDT(b.start);
+    if (d && arr && dep){ b.start = d + 'T' + dep; b.end = d + 'T' + arr; b.timeHint = undefined; bkReviewRender(); } return; }
   const off = e.target.closest('[data-codeoff]'); if (!off) return;
   bkCollect(); const [i, ci] = off.dataset.codeoff.split(':').map(Number);
   state.bk.items[i].codes = state.bk.items[i].codes.filter(x => x !== ci); bkReviewRender();
@@ -8318,6 +8325,21 @@ async function lookupDep(b, manual){
 }
 document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('[data-deplook]'); if (!b) return; e.preventDefault(); e.stopPropagation();
   const bk = state.bookings.find(x => x.id === b.dataset.deplook); if (!bk) return; b.disabled = true; b.textContent = 'Looking it up…'; lookupDep(bk, true).finally(() => { b.disabled = false; b.textContent = 'Look it up'; }); }, true);
+// A ride (flight, train, bus, ferry) read with one time only, or none. The one time may be the arrival: it happened, a
+// train saved as leaving at the time it arrived, and the train was missed. Say so wherever the booking shows.
+const MOVES = ['flight', 'train', 'bus', 'ferry'];
+function bkTimeIssue(b){
+  if (!b || !MOVES.includes(b.type) || !b.start) return '';
+  if (b.start.length <= 10) return b.type === 'flight' && depHM(b) ? '' : 'none';
+  return b.end && b.end.length > 10 ? '' : 'one';
+}
+// The warning on a booking being reviewed, with a one-tap fix when the ticket shows an earlier time on the same day.
+function bkTimeWarn(b, i){
+  const k = bkTimeIssue(b); if (!k) return '';
+  if (k === 'none') return `<p class="bkwarn">⚠ No departure time was read from the ticket. Type it in from the ticket before saving.</p>`;
+  const st = b.start.slice(11, 16), hint = /^\d{2}:\d{2}$/.test(b.timeHint || '') && b.timeHint < st ? b.timeHint : '';
+  return `<p class="bkwarn">⚠ Only one time was read: <b>${st}</b>. ${hint ? `The ticket also shows <b>${hint}</b>: if that's when it leaves, ${st} is the arrival.<br><button class="btn small" type="button" data-bktimes="${i}|${hint}">Departs ${hint}, arrives ${st}</button>` : `Check on the ticket that ${st} is the departure, not the arrival, and add the arrival.`}</p>`;
+}
 function bkWhen(b){
   if (!b.start) return '';
   if (b.type === 'flight' && b.start.length <= 10){ const d = depHM(b);
@@ -8346,7 +8368,7 @@ function bkItinerary(list, { dayLabels = true, from = '', to = '9999' } = {}){
     const tm = e.at.length > 10 ? e.at.slice(11, 16) : !e.co && b.type === 'flight' ? depHM(b) : '';
     const title = e.co ? (b.type === 'hotel' ? 'Check out · ' : 'Return car · ') + esc(b.title) : (b.type === 'hotel' ? 'Check in · ' : '') + esc(b.title);
     const route = b.from && b.to && !b.title.includes(bkCity(b.to)) ? esc(b.from) + ' → ' + esc(b.to) : '';
-    const sub = e.co ? esc(b.address || b.ref || '') : [route, !['hotel','car'].includes(b.type) && b.end && b.end.length > 10 ? 'lands ' + b.end.slice(11, 16) + (b.type === 'flight' && !tm && !e.co ? ' · no departure time saved' : '') : '', b.seat ? esc(seatTxt(b.seat)) : '', b.type === 'hotel' ? esc(b.address || '') : '', b.ref ? esc(b.ref) : ''].filter(Boolean).join(' · ');
+    const sub = e.co ? esc(b.address || b.ref || '') : [bkTimeIssue(b) === 'one' ? '<span style="color:var(--warn)">⚠ check the time on the ticket</span>' : '', route, !['hotel','car'].includes(b.type) && b.end && b.end.length > 10 ? (b.type === 'flight' ? 'lands ' : 'arrives ') + b.end.slice(11, 16) + (b.type === 'flight' && !tm && !e.co ? ' · no departure time saved' : '') : '', b.seat ? esc(seatTxt(b.seat)) : '', b.type === 'hotel' ? esc(b.address || '') : '', b.ref ? esc(b.ref) : ''].filter(Boolean).join(' · ');
     out += `<button type="button" class="bk ${d < td ? 'past' : ''} ${e.co ? 'co' : ''}" data-bkopen="${esc(b.id)}"><span class="tm">${dayLabels ? tm : (d === td ? 'Today' : d === addDays(td, 1) ? 'Tmrw' : shortDate(d)) + (tm ? '<br>' + tm : '')}</span><span class="ic" aria-hidden="true">${(BK_TYPES[b.type] || BK_TYPES.other)[0]}</span><span class="ti">${title}<span class="sub">${sub || '&nbsp;'}</span></span>${!e.co && (b.codes || []).length ? `<span class="chip">${b.type === 'flight' ? 'Boarding pass' : 'Ticket'}</span>` : !e.co && b.fileId ? '<span class="chip">PDF</span>' : '<span></span>'}</button>`;
   }
   return out;
@@ -9171,7 +9193,11 @@ function openBooking(id){
   const [ic, tl] = BK_TYPES[b.type] || BK_TYPES.other, t = b.tripId && state.tripMap[b.tripId];
   const exp = b.expenseId && state.items.find(i => i.id === b.expenseId);
   const files = bkFilesOf(b);
-  const rows = [['When', bkWhen(b)], ['Status', b.type === 'flight' ? [flightLine(b), flightChecked(b)].filter(Boolean).join('<br>') : ''], ['Reference', esc(b.ref)], ['Number', esc(b.number)], [b.type === 'hotel' ? 'Room' : 'Seat', esc(b.seat)], ['Travellers', esc((b.travellers || []).join(', '))],
+  const ride = MOVES.includes(b.type) && b.start, issue = bkTimeIssue(b), dep = ride ? depHM(b) : '';
+  const rideRows = ride ? [['Departs', `${wday(b.start)} ${fmtDT(b.start.slice(0, 10))}${dep ? ' <b>' + dep + '</b>' : ' · <b>time not saved</b>'}${b.from ? ' · ' + esc(b.from) : ''}${b.type === 'flight' && b.start.length <= 10 && dep ? ' (flight data)' : ''}`],
+    ['Arrives', b.end && b.end.length > 10 ? `${b.end.slice(0, 10) === b.start.slice(0, 10) ? '' : wday(b.end) + ' ' + fmtDT(b.end.slice(0, 10)) + ' '}<b>${b.end.slice(11, 16)}</b>${b.to ? ' · ' + esc(b.to) : ''}` : `<b>time not saved</b>${b.to ? ' · ' + esc(b.to) : ''}`],
+    ['Check', issue ? `<span class="bkwarn" style="display:block">⚠ ${issue === 'none' ? 'No departure time was read from the ticket.' : 'Only one time was read from the ticket: make sure ' + dep + ' is the departure, not the arrival.'} Check it against ${files.length ? 'the PDF' : 'your ticket'} and use Edit to fix it.</span>` : '']] : [['When', bkWhen(b)]];
+  const rows = [...rideRows, ['Status', b.type === 'flight' ? [flightLine(b), flightChecked(b)].filter(Boolean).join('<br>') : ''], ['Reference', esc(b.ref)], ['Number', esc(b.number)], [b.type === 'hotel' ? 'Room' : 'Seat', esc(b.seat)], ['Travellers', esc((b.travellers || []).join(', '))],
     ['Address', b.address ? `<a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(b.address)}" target="_blank" rel="noopener">${esc(b.address)}</a>` : ''],
     ['Details', esc(b.details)], ['Provider', esc(b.provider)], ['Price', b.price ? money(b.price, b.currency || 'EUR') : ''], ['Trip', t ? esc(t.name) : '']].filter(r => r[1]);
   const cands = exp ? [] : bkExpCands({ cur: b.currency || 'EUR', total: b.price || 0, items: [b] }, b.tripId);
